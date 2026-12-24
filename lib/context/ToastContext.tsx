@@ -1,6 +1,6 @@
 "use client";
 
-import React, { createContext, useContext, useState, useCallback, useEffect } from "react";
+import React, { createContext, useContext, useState, useCallback } from "react";
 import { CheckCircle2, XCircle, Info, AlertTriangle, X } from "lucide-react";
 
 export interface Toast {
@@ -64,16 +64,6 @@ export function useToast() {
   }
   return context.toast;
 }
-
-// Global hook export styled like react-hot-toast
-export const toast = {
-  success: (msg: string) => {
-    console.warn("Global toast called outside context. Use useToast() hook within ToastProvider components.");
-  },
-  error: (msg: string) => {
-    console.warn("Global toast called outside context. Use useToast() hook within ToastProvider components.");
-  }
-};
 
 function ToastContainer({ toasts, dismiss }: { toasts: Toast[]; dismiss: (id: string) => void }) {
   if (toasts.length === 0) return null;

@@ -1,34 +1,8 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Node's CommonJS test runner and isolated TypeScript loader. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
-const ts = require("typescript");
-
-// Run the project's TS/TSX with Node's built-in test runner, without adding a
-// test dependency. Every database/session import is replaced by an in-memory fake.
-function loader(mocks = {}) {
-  const cache = new Map();
-  function load(file) {
-    if (cache.has(file)) return cache.get(file).exports;
-    const loadedModule = { exports: {} };
-    cache.set(file, loadedModule);
-    const code = ts.transpileModule(fs.readFileSync(file, "utf8"), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
-    }).outputText;
-    const localRequire = (specifier) => {
-      if (Object.hasOwn(mocks, specifier)) return mocks[specifier];
-      if (!specifier.startsWith("@/")) return require(specifier);
-      const base = path.join(process.cwd(), specifier.slice(2));
-      const target = [base, `${base}.ts`, `${base}.tsx`].find((candidate) => fs.existsSync(candidate) && fs.statSync(candidate).isFile());
-      if (!target) throw new Error(`Unresolved test import: ${specifier}`);
-      return load(target);
-    };
-    new Function("require", "module", "exports", "__filename", "__dirname", code)(localRequire, loadedModule, loadedModule.exports, file, path.dirname(file));
-    return loadedModule.exports;
-  }
-  return (file) => load(path.join(process.cwd(), file));
-}
+const { loader } = require("./helpers.cjs");
 
 const load = loader();
 const contracts = load("lib/contracts.ts");
@@ -86,6 +60,16 @@ test("draft uses the booking, translates the event, and never copies private not
   assert.equal(contracts.createContractDraft({ ...booking, date: 31, month: 11 }).endDate, "2027-01-01");
 });
 
+test("package titles and custom events are translated in the Arabic contract", () => {
+  const name = (eventType) => contracts.createContractDraft({ ...booking, eventType }).eventType;
+  assert.equal(name("Pack Mariage"), "حفل زفاف");
+  assert.equal(name("Fiançailles & Outia"), "حفل خطوبة / حفل وطية");
+  assert.equal(name("Séminaire & Pro"), "ندوة");
+  assert.equal(name("Autre: Anniversaire"), "حفل عيد ميلاد");
+  assert.equal(name("Autre: Exposition"), "Exposition");
+  assert.equal(name("Autre événement"), "مناسبة أخرى");
+});
+
 test("validation accepts Arabic digits, midnight and millime precision", () => {
   const result = contracts.validateContractData({ ...validData(), ownerCin: "٠١٢٣٤٥٦٧", renterCin: "۱۲۳۴۵۶۷۸", adminNotes: "SECRET" });
   assert.equal(result.valid, true);
@@ -119,17 +103,17 @@ test("all ten clauses and the editable amounts are present", () => {
 test("save/reopen/update writes only its namespaced contract and preserves all existing data", async () => {
   const api = server();
   const originalBooking = JSON.stringify(booking);
-  assert.equal(await api.actions.getBookingContractAction(booking.id), null);
+  assert.deepEqual(await api.actions.getBookingContractAction(booking.id), { success: true, contract: null });
   const result = await api.actions.saveBookingContractAction(booking.id, validData());
   assert.equal(result.success, true);
   assert.equal(api.records.size, 2);
   assert.deepEqual(api.records.get("site-settings").value, { untouched: true });
-  const reopened = await api.actions.getBookingContractAction(booking.id);
+  const { contract: reopened } = await api.actions.getBookingContractAction(booking.id);
   assert.deepEqual(reopened.data, result.contract.data);
   assert.equal(reopened.dossierNum, booking.dossierNum);
   const changed = { ...reopened.data, securityDeposit: 450 };
   await api.actions.saveBookingContractAction(booking.id, changed);
-  assert.equal((await api.actions.getBookingContractAction(booking.id)).data.securityDeposit, 450);
+  assert.equal((await api.actions.getBookingContractAction(booking.id)).contract.data.securityDeposit, 450);
   assert.equal(JSON.stringify(booking), originalBooking);
   assert.ok(api.calls.filter(([name]) => name === "appSetting.upsert").every(([, where]) => where.key === "booking-contract:42"));
   assert.ok(!api.calls.some(([name]) => /delete|booking\.update|executeRaw/.test(name)));
@@ -140,8 +124,15 @@ test("invalid contracts and expired sessions cannot write data", async () => {
   assert.equal((await api.actions.saveBookingContractAction(booking.id, {})).success, false);
   assert.equal(api.calls.length, 0);
   api.logout();
-  await assert.rejects(api.actions.getBookingContractAction(booking.id), /Session/);
-  await assert.rejects(api.actions.saveBookingContractAction(booking.id, validData()), /Session/);
+  // Returned, not thrown: Next.js hides the message of a thrown error in production.
+  for (const result of [
+    await api.actions.getBookingContractAction(booking.id),
+    await api.actions.saveBookingContractAction(booking.id, validData()),
+  ]) {
+    assert.equal(result.success, false);
+    assert.equal(result.sessionExpired, true);
+    assert.match(result.error, /session a expiré/);
+  }
   assert.equal(api.calls.length, 0);
 });
 

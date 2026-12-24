@@ -43,8 +43,14 @@ export function ContractModal({ booking, ownerPhone, onClose }: { booking: Booki
 
   useEffect(() => {
     let ignore = false;
-    getBookingContractAction(booking.id).then((contract) => {
+    getBookingContractAction(booking.id).then((result) => {
       if (ignore) return;
+      if (!result.success) {
+        setLoadError(result.error);
+        setLoading(false);
+        return;
+      }
+      const { contract } = result;
       const draft = contract?.data || initialDraft;
       setData(draft);
       setSavedSignature(JSON.stringify(draft));
@@ -139,7 +145,7 @@ export function ContractModal({ booking, ownerPhone, onClose }: { booking: Booki
       if (!result.success) {
         setErrors(result.errors);
         setActiveTab("edit");
-        throw new Error("Veuillez vérifier les informations du contrat.");
+        throw new Error(result.error);
       }
       setData(result.contract.data);
       setSavedSignature(JSON.stringify(result.contract.data));

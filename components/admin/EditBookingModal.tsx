@@ -1,10 +1,12 @@
 "use client";
 
 import { useState } from "react";
-import { Calendar, Clock4, ShieldCheck, X } from "lucide-react";
+import { Calendar, Clock4, Loader2, ShieldCheck, X } from "lucide-react";
 import type { Booking } from "@/lib/context/BookingContext";
 import type { SettingExtra } from "@/app/actions/settings";
+import { getExtraPrice as getConfiguredExtraPrice } from "@/lib/pricing";
 import {
+  getEventTypeOptions,
   getExtraKeysForOptionLabels,
   hydrateExtrasFromOptionLabels,
   splitBookingSpecialNeeds,
@@ -14,14 +16,6 @@ const MONTH_NAMES_FR = [
   "Janvier", "Février", "Mars", "Avril", "Mai", "Juin",
   "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre",
 ];
-
-const DEFAULT_EXTRA_PRICES: Record<string, number> = {
-  decoration: 500,
-  sonorisation: 400,
-  climatisation: 250,
-  traiteur: 1000,
-  autres: 150,
-};
 
 function formatReservationCreatedAt(value?: string) {
   if (!value) return "Date de demande indisponible";
@@ -43,6 +37,7 @@ interface EditBookingModalProps {
   onSave: (id: number, data: Partial<Omit<Booking, "id" | "dossierNum">>) => Promise<void>;
   getExtraLabel: (key: string) => string;
   availableExtras?: Record<string, SettingExtra>;
+  packTitles?: string[];
 }
 
 export function EditBookingModal({
@@ -52,6 +47,7 @@ export function EditBookingModal({
   onSave,
   getExtraLabel,
   availableExtras,
+  packTitles,
 }: EditBookingModalProps) {
   const parsedSpecialNeeds = splitBookingSpecialNeeds(booking.specialNeeds);
   const matchedLegacyOptionKeys = getExtraKeysForOptionLabels(parsedSpecialNeeds.optionLabels, availableExtras);
@@ -70,14 +66,21 @@ export function EditBookingModal({
   const [adminNotes, setAdminNotes] = useState(booking.adminNotes || "");
   const [status, setStatus] = useState<Booking["status"]>(targetStatus || booking.status || "pending");
   const [paymentError, setPaymentError] = useState("");
+  const [isSaving, setIsSaving] = useState(false);
   const [eventDate, setEventDate] = useState(booking.date);
   const [eventMonth, setEventMonth] = useState(booking.month !== undefined ? booking.month : 4);
   const [eventYear, setEventYear] = useState(booking.year !== undefined ? booking.year : 2026);
   const [eventSlot, setEventSlot] = useState<Booking["slot"]>(booking.slot);
 
-  const yearOptions = Array.from({ length: 6 }, (_, index) => new Date().getFullYear() + index);
+  // The year of the booking stays available once it is over.
+  const yearOptions = Array.from(new Set([
+    booking.year ?? new Date().getFullYear(),
+    ...Array.from({ length: 6 }, (_, index) => new Date().getFullYear() + index),
+  ])).sort((a, b) => a - b);
+  const eventTypeOptions = getEventTypeOptions(booking.eventType, packTitles);
 
-  const getExtraPrice = (key: string) => availableExtras?.[key]?.price ?? DEFAULT_EXTRA_PRICES[key] ?? 0;
+  const getExtraPrice = (key: string) =>
+    getConfiguredExtraPrice(key, availableExtras ? { packs: [], extras: availableExtras } : null);
 
   const handleExtraToggle = (key: string, checked: boolean) => {
     const wasSelected = Boolean(extras[key]);
@@ -91,13 +94,14 @@ export function EditBookingModal({
   };
 
   const handleSave = async () => {
+    if (isSaving) return;
     if (status === "confirmed" && advancePayment <= 0) {
       setPaymentError("Le montant d'avance est obligatoire avant de confirmer la réservation.");
       return;
     }
 
     setPaymentError("");
-    const remainingAmount = Math.max(0, totalPrice - advancePayment);
+    setIsSaving(true);
     await onSave(booking.id, {
       date: eventDate,
       month: eventMonth,
@@ -110,10 +114,10 @@ export function EditBookingModal({
       extras,
       totalPrice,
       advancePayment,
-      remainingAmount,
       adminNotes,
       status,
     });
+    setIsSaving(false);
   };
 
   return (
@@ -255,18 +259,9 @@ export function EditBookingModal({
                   onChange={(e) => setEventType(e.target.value)}
                   className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#C5A880]/20 focus:border-[#C5A880] transition-all font-semibold"
                 >
-                  <option value="Mariage">Mariage</option>
-                  <option value="Fiançailles">Fiançailles</option>
-                  <option value="Outia">Outia</option>
-                  <option value="Henna Sghira">Henna Sghira</option>
-                  <option value="Henna Kbira">Henna Kbira</option>
-                  <option value="T'hour">T'hour</option>
-                  <option value="Cocktail / réception">Cocktail / réception</option>
-                  <option value="Fête École / Garderie">Fête École / Garderie</option>
-                  <option value="Spectacle / Gala">Spectacle / Gala</option>
-                  <option value="Réunion / Séminaire / Conférence">Réunion / Séminaire / Conférence</option>
-                  <option value="Événement associatif (forum.. )">Événement associatif (forum.. )</option>
-                  <option value="Autre événement">Autre événement</option>
+                  {eventTypeOptions.map((option) => (
+                    <option key={option} value={option}>{option}</option>
+                  ))}
                 </select>
               </div>
             </div>
@@ -371,6 +366,9 @@ export function EditBookingModal({
             >
               <option value="pending">En attente de confirmation</option>
               <option value="confirmed">Confirmé</option>
+              {(booking.status === "rejected" || booking.status === "cancelled") && (
+                <option value={booking.status}>{booking.status === "rejected" ? "Refusée" : "Annulée"}</option>
+              )}
             </select>
           </div>
         </div>
@@ -384,9 +382,11 @@ export function EditBookingModal({
           </button>
           <button
             onClick={handleSave}
-            className="px-6 py-3 bg-[#1A242B] hover:bg-slate-800 text-white rounded-xl text-xs font-bold shadow-md shadow-slate-900/10 transition-all hover:-translate-y-0.5"
+            disabled={isSaving}
+            className="inline-flex items-center gap-2 px-6 py-3 bg-[#1A242B] hover:bg-slate-800 disabled:cursor-wait disabled:opacity-60 text-white rounded-xl text-xs font-bold shadow-md shadow-slate-900/10 transition-all hover:-translate-y-0.5"
           >
-            Enregistrer les Modifications
+            {isSaving && <Loader2 size={14} className="animate-spin" />}
+            {isSaving ? "Enregistrement..." : "Enregistrer les Modifications"}
           </button>
         </div>
       </div>

@@ -46,3 +46,44 @@ model AppSetting {
 
   @@map("app_settings")
 }
+
+// Request sent from /ramadan-2027. Created at runtime by lib/server/ramadan.ts.
+model RamadanRequest {
+  id               Int      @id @default(autoincrement())
+  dossierNum       String   @unique
+  status           String   @default("pending") // "pending" | "accepted" | "rejected"
+  person           String
+  organization     String
+  organizationType String
+  phone            String
+  email            String   @default("")
+  social           String   @default("")
+  eventType        String
+  preferredTime    String   @default("")
+  audience         Int?
+  technicalNeeds   String   @default("")
+  requestedSlots   Json     // [{ day: "2027-02-10", period: "soiree" }]
+  adminNotes       String   @default("")
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @default(now()) @updatedAt
+
+  reservations     RamadanReservation[]
+
+  @@map("ramadan_requests")
+}
+
+// One reserved (or manually blocked) period. A released row is kept, with activeKey = null.
+model RamadanReservation {
+  id         Int       @id @default(autoincrement())
+  day        String    // "2027-02-10"
+  period     String    // "matin" | "apres_midi" | "fin_apres_midi" | "soiree"
+  activeKey  String?   @unique // "2027-02-10:soiree" while reserved
+  requestId  Int?
+  label      String    @default("")
+  createdAt  DateTime  @default(now())
+  releasedAt DateTime?
+
+  request    RamadanRequest? @relation(fields: [requestId], references: [id])
+
+  @@map("ramadan_reservations")
+}

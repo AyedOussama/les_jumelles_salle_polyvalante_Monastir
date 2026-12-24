@@ -1,16 +1,22 @@
 "use server";
 
-import type { Prisma } from "@/lib/generated/prisma/client";
+import type { Booking, Prisma } from "@/lib/generated/prisma/client";
 import { sendBookingNotificationEmail } from "@/lib/email/booking-notification";
+import { calculateBookingPrice } from "@/lib/pricing";
 import { prisma } from "@/lib/prisma";
+import { fromDayKey, getMainSlotForPeriod, parseRamadanSlots, type MainSlot, type RamadanSlot } from "@/lib/ramadan";
+import { createDossierNumber } from "@/lib/server/dossier";
+import { UserFacingError, toActionFailure } from "@/lib/server/errors";
+import { assertMainSlotFree, ensureRamadanTables, findActiveReservations, withCalendarLock } from "@/lib/server/ramadan";
+import { getClientKey, isRateLimited, recordAttempt } from "@/lib/server/rate-limit";
 import { revalidatePath } from "next/cache";
-import { headers } from "next/headers";
 import { requireAdminSession } from "./auth";
 import { getSettingsAction } from "./settings";
 
 const LEGACY_EXTRA_KEYS = ["decoration", "sonorisation", "climatisation", "traiteur", "autres"] as const;
 const BOOKING_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
 const MAX_BOOKINGS_PER_WINDOW = 10;
+const MAX_ADMIN_NOTES_LENGTH = 10_000;
 
 type BookingExtraKey = (typeof LEGACY_EXTRA_KEYS)[number];
 export type BookingExtras = Record<string, boolean>;
@@ -22,6 +28,8 @@ export interface PublicBookingAvailability {
   slot: "matinee" | "soiree";
   status: "pending" | "confirmed";
   pendingCount: number;
+  /** The slot is taken by the Ramadan 2027 calendar rather than by a booking. */
+  takenByRamadan: boolean;
 }
 
 let bookingExtrasColumnReady: Promise<void> | null = null;
@@ -36,26 +44,12 @@ export interface BookingData {
   phone: string;
   eventType: string;
   specialNeeds?: string;
-  totalPrice?: number;
   extras: BookingExtras;
 }
 
 type BookingStatus = "pending" | "confirmed" | "rejected" | "cancelled";
-
-type BookingSubmissionAttempt = {
-  count: number;
-  firstAttemptAt: number;
-};
-
-const globalForBookingRateLimit = globalThis as typeof globalThis & {
-  bookingSubmissionAttempts?: Map<string, BookingSubmissionAttempt>;
-};
-
-const bookingSubmissionAttempts =
-  globalForBookingRateLimit.bookingSubmissionAttempts ??
-  new Map<string, BookingSubmissionAttempt>();
-
-globalForBookingRateLimit.bookingSubmissionAttempts = bookingSubmissionAttempts;
+/** Hidden from the whole site, but the row stays in the database. */
+const DELETED_STATUS = "deleted";
 
 function normalizeExtras(extras?: BookingExtras | null): BookingExtras {
   const normalized: BookingExtras = {};
@@ -123,43 +117,21 @@ function toPrismaJson(value: BookingExtras): Prisma.InputJsonValue {
   return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 }
 
-function getErrorMessage(error: unknown, fallback: string) {
-  return error instanceof Error ? error.message : fallback;
-}
-
-async function getClientKey() {
-  const requestHeaders = await headers();
-  const forwardedFor = requestHeaders.get("x-forwarded-for");
-  const ip = forwardedFor?.split(",")[0]?.trim();
-
-  return ip || requestHeaders.get("x-real-ip") || "unknown";
-}
-
 async function assertBookingSubmissionAllowed() {
-  const clientKey = await getClientKey();
-  const now = Date.now();
-  const attempt = bookingSubmissionAttempts.get(clientKey);
+  const attemptKey = `booking:${await getClientKey()}`;
 
-  if (!attempt || now - attempt.firstAttemptAt > BOOKING_RATE_LIMIT_WINDOW_MS) {
-    bookingSubmissionAttempts.set(clientKey, {
-      count: 1,
-      firstAttemptAt: now,
-    });
-    return;
-  }
-
-  if (attempt.count >= MAX_BOOKINGS_PER_WINDOW) {
-    throw new Error(
+  if (isRateLimited(attemptKey, MAX_BOOKINGS_PER_WINDOW, BOOKING_RATE_LIMIT_WINDOW_MS)) {
+    throw new UserFacingError(
       "Trop de demandes depuis cette connexion. Réessayez plus tard ou contactez-nous par téléphone."
     );
   }
 
-  attempt.count += 1;
+  recordAttempt(attemptKey, BOOKING_RATE_LIMIT_WINDOW_MS);
 }
 
 function assertPositiveInteger(value: unknown, label: string) {
   if (!Number.isInteger(value) || Number(value) <= 0) {
-    throw new Error(`${label} invalide.`);
+    throw new UserFacingError(`${label} invalide.`);
   }
 }
 
@@ -167,23 +139,24 @@ function validateBookingDate(
   day: unknown,
   month: unknown,
   year: unknown,
-  options: { allowPast?: boolean } = {}
+  // An existing booking keeps its own year, even once that year is over.
+  options: { allowPast?: boolean; existingYear?: number } = {}
 ) {
   if (!Number.isInteger(day) || Number(day) < 1 || Number(day) > 31) {
-    throw new Error("Date invalide.");
+    throw new UserFacingError("Date invalide.");
   }
 
   if (!Number.isInteger(month) || Number(month) < 0 || Number(month) > 11) {
-    throw new Error("Mois invalide.");
+    throw new UserFacingError("Mois invalide.");
   }
 
   const currentYear = new Date().getFullYear();
   if (
     !Number.isInteger(year) ||
-    Number(year) < currentYear ||
+    Number(year) < Math.min(currentYear, options.existingYear ?? currentYear) ||
     Number(year) > currentYear + 5
   ) {
-    throw new Error("Année invalide.");
+    throw new UserFacingError("Année invalide.");
   }
 
   const eventDate = new Date(Number(year), Number(month), Number(day));
@@ -192,19 +165,19 @@ function validateBookingDate(
     eventDate.getMonth() !== Number(month) ||
     eventDate.getDate() !== Number(day)
   ) {
-    throw new Error("Date invalide.");
+    throw new UserFacingError("Date invalide.");
   }
 
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   if (!options.allowPast && eventDate < today) {
-    throw new Error("La date sélectionnée est déjà passée.");
+    throw new UserFacingError("La date sélectionnée est déjà passée.");
   }
 }
 
 function validateSlot(slot: unknown): asserts slot is "matinee" | "soiree" {
   if (slot !== "matinee" && slot !== "soiree") {
-    throw new Error("Créneau horaire invalide.");
+    throw new UserFacingError("Créneau horaire invalide.");
   }
 }
 
@@ -214,12 +187,12 @@ function sanitizeText(value: unknown, maxLength: number) {
 
 function validatePhoneNumber(phone: string) {
   if (!/^[+\d\s()./-]{6,32}$/.test(phone)) {
-    throw new Error("Numéro de téléphone invalide.");
+    throw new UserFacingError("Numéro de téléphone invalide.");
   }
 
   const digits = phone.replace(/\D/g, "");
   if (digits.length < 8 || digits.length > 15) {
-    throw new Error("Numéro de téléphone invalide.");
+    throw new UserFacingError("Numéro de téléphone invalide.");
   }
 }
 
@@ -235,46 +208,35 @@ function assertValidStatus(status: unknown): asserts status is BookingStatus {
     status !== "rejected" &&
     status !== "cancelled"
   ) {
-    throw new Error("Statut invalide.");
+    throw new UserFacingError("Statut invalide.");
   }
 }
 
-function getPublicCreateBookingError(error: unknown) {
-  const message = getErrorMessage(error, "");
-  const publicMessages = new Set([
-    "Nom, téléphone et type d'événement sont obligatoires.",
-    "Numéro de téléphone invalide.",
-    "Créneau horaire invalide.",
-    "Date invalide.",
-    "Mois invalide.",
-    "Année invalide.",
-    "La date sélectionnée est déjà passée.",
-    "Options de réservation invalides.",
-    "Impossible de générer un numéro de dossier unique après plusieurs tentatives.",
-    "Trop de demandes depuis cette connexion. Réessayez plus tard ou contactez-nous par téléphone.",
-  ]);
-
-  return publicMessages.has(message)
-    ? message
-    : "Impossible d'enregistrer la réservation pour le moment. Veuillez réessayer.";
-}
-
-function toPublicAvailabilityEntry(booking: {
-  date: number;
-  month: number;
-  year: number;
-  slot: string;
-  status: string;
-  pendingCount?: number;
-}): PublicBookingAvailability {
+function toBookingRecord(booking: Booking) {
   return {
+    id: booking.id,
+    dossierNum: booking.dossierNum,
     date: booking.date,
     month: booking.month,
     year: booking.year,
-    slot: booking.slot as "matinee" | "soiree",
-    status: booking.status === "confirmed" ? "confirmed" : "pending",
-    pendingCount: booking.pendingCount || 0,
+    slot: booking.slot as MainSlot,
+    status: booking.status as BookingStatus,
+    name: booking.name,
+    phone: booking.phone,
+    eventType: booking.eventType,
+    specialNeeds: booking.specialNeeds || "",
+    extras: buildBookingExtras(booking),
+    totalPrice: booking.totalPrice || 0,
+    advancePayment: booking.advancePayment || 0,
+    remainingAmount: booking.remainingAmount || 0,
+    adminNotes: booking.adminNotes || "",
+    createdAt: booking.createdAt.toISOString(),
   };
+}
+
+function revalidateBookingPaths() {
+  revalidatePath("/(admin)/dashboard");
+  revalidatePath("/");
 }
 
 async function ensureBookingExtrasColumn() {
@@ -292,49 +254,61 @@ async function ensureBookingExtrasColumn() {
 }
 
 /**
- * Fetch anonymous slot availability for the public booking calendar.
+ * Fetch anonymous slot availability for the public booking calendar, including the slots
+ * used by the Ramadan 2027 calendar.
  * It intentionally excludes names, phone numbers, dossier numbers, payments and notes.
  */
 export async function getPublicAvailabilityAction(): Promise<PublicBookingAvailability[]> {
   try {
-    const dbBookings = await prisma.booking.findMany({
-      where: {
-        status: { in: ["pending", "confirmed"] },
-      },
-      select: {
-        date: true,
-        month: true,
-        year: true,
-        slot: true,
-        status: true,
-      },
-    });
+    await ensureRamadanTables();
+    const [dbBookings, ramadanReservations, ramadanRequests] = await Promise.all([
+      prisma.booking.findMany({
+        where: { status: { in: ["pending", "confirmed"] } },
+        select: { date: true, month: true, year: true, slot: true, status: true },
+      }),
+      findActiveReservations(),
+      prisma.ramadanRequest.findMany({
+        where: { status: "pending" },
+        select: { requestedSlots: true },
+      }),
+    ]);
 
     const bySlot = new Map<string, PublicBookingAvailability>();
+    const getEntry = (date: number, month: number, year: number, slot: MainSlot) => {
+      const key = `${year}-${month}-${date}-${slot}`;
+      let entry = bySlot.get(key);
+      if (!entry) {
+        entry = { date, month, year, slot, status: "pending", pendingCount: 0, takenByRamadan: false };
+        bySlot.set(key, entry);
+      }
+      return entry;
+    };
+    const getEntryForPeriod = ({ day, period }: RamadanSlot) => {
+      const slot = getMainSlotForPeriod(period);
+      const { date, month, year } = fromDayKey(day);
+      return slot ? getEntry(date, month, year, slot) : null;
+    };
 
     dbBookings.forEach((booking) => {
       if (booking.slot !== "matinee" && booking.slot !== "soiree") return;
+      const entry = getEntry(booking.date, booking.month, booking.year, booking.slot);
+      if (booking.status === "confirmed") entry.status = "confirmed";
+      else entry.pendingCount += 1;
+    });
 
-      const key = `${booking.year}-${booking.month}-${booking.date}-${booking.slot}`;
-      const current =
-        bySlot.get(key) ||
-        toPublicAvailabilityEntry({
-          date: booking.date,
-          month: booking.month,
-          year: booking.year,
-          slot: booking.slot,
-          status: "pending",
-        });
+    ramadanReservations.forEach((reservation) => {
+      const entry = getEntryForPeriod(reservation as RamadanSlot);
+      if (!entry) return;
+      entry.status = "confirmed";
+      entry.takenByRamadan = true;
+    });
 
-      if (booking.status === "confirmed") {
-        current.status = "confirmed";
-      }
-
-      if (booking.status === "pending") {
-        current.pendingCount += 1;
-      }
-
-      bySlot.set(key, current);
+    ramadanRequests.forEach((request) => {
+      // A request covering the morning and the afternoon counts once for the same "matinée".
+      const entries = new Set(parseRamadanSlots(request.requestedSlots).map(getEntryForPeriod));
+      entries.forEach((entry) => {
+        if (entry) entry.pendingCount += 1;
+      });
     });
 
     return Array.from(bySlot.values());
@@ -353,31 +327,27 @@ export async function getBookingsAction() {
     await ensureBookingExtrasColumn();
 
     const dbBookings = await prisma.booking.findMany({
+      where: { status: { not: DELETED_STATUS } },
       orderBy: { createdAt: "desc" },
     });
 
-    return dbBookings.map((b) => ({
-      id: b.id,
-      dossierNum: b.dossierNum,
-      date: b.date,
-      month: b.month,
-      year: b.year,
-      slot: b.slot as "matinee" | "soiree",
-      status: b.status as BookingStatus,
-      name: b.name,
-      phone: b.phone,
-      eventType: b.eventType,
-      specialNeeds: b.specialNeeds || "",
-      extras: buildBookingExtras(b),
-      totalPrice: b.totalPrice || 0,
-      advancePayment: b.advancePayment || 0,
-      remainingAmount: b.remainingAmount || 0,
-      adminNotes: b.adminNotes || "",
-      createdAt: b.createdAt.toISOString(),
-    }));
+    return { success: true as const, bookings: dbBookings.map(toBookingRecord) };
   } catch (error) {
     console.error("[Prisma getBookingsAction Error]:", error);
-    throw new Error("Impossible de charger les réservations.");
+    return toActionFailure(error, "Impossible de charger les réservations.");
+  }
+}
+
+/** Same rule as the calendar: a requested slot can be requested again, a reserved one cannot. */
+async function assertMainSlotStillOpen(slot: { date: number; month: number; year: number; slot: MainSlot }) {
+  try {
+    await ensureRamadanTables();
+    await assertMainSlotFree(prisma, slot, 0);
+  } catch (error) {
+    // The admin version of the message names the other file: keep it out of the public site.
+    throw error instanceof UserFacingError
+      ? new UserFacingError("Ce créneau vient d'être réservé. Choisissez une autre date ou un autre créneau.")
+      : error;
   }
 }
 
@@ -395,7 +365,7 @@ export async function createBookingAction(data: BookingData) {
     const safeSpecialNeeds = sanitizeText(data.specialNeeds, 500);
 
     if (!safeName || !safePhone || !safeEventType) {
-      throw new Error("Nom, téléphone et type d'événement sont obligatoires.");
+      throw new UserFacingError("Nom, téléphone et type d'événement sont obligatoires.");
     }
 
     validatePhoneNumber(safePhone);
@@ -404,40 +374,29 @@ export async function createBookingAction(data: BookingData) {
     validateBookingDate(data.date, data.month, data.year);
 
     if (typeof data.extras !== "object" || data.extras === null) {
-      throw new Error("Options de réservation invalides.");
+      throw new UserFacingError("Options de réservation invalides.");
     }
 
-    const safeExtras = normalizeExtras(data.extras);
+    const requestedSlot = { date: data.date, month: data.month, year: data.year, slot: data.slot };
+    await assertMainSlotStillOpen(requestedSlot);
+
+    // The price and the list of options always come from the settings, never from the browser.
+    const settings = await getSettingsAction();
+    const requestedExtras = data.extras;
+    const safeExtras = normalizeExtras(Object.fromEntries(
+      Object.keys(settings.extras).map((key) => [key, requestedExtras[key] === true]),
+    ));
     const legacyExtras = buildLegacyExtras(safeExtras);
-    const safeTotalPrice = sanitizeAmount(data.totalPrice);
 
-    let dossierNum = "";
-    let isUnique = false;
-    let attempts = 0;
+    const dossierNum = await createDossierNumber("JUM", async (candidate) =>
+      Boolean(await prisma.booking.findUnique({ where: { dossierNum: candidate }, select: { id: true } })),
+    );
 
-    // Retrying mechanism to generate a unique random dossier code
-    while (!isUnique && attempts < 10) {
-      dossierNum = `JUM-${Math.floor(1000 + Math.random() * 9000)}`;
-      const existing = await prisma.booking.findUnique({
-        where: { dossierNum },
-      });
-      if (!existing) {
-        isUnique = true;
-      }
-      attempts++;
-    }
-
-    if (!isUnique) {
-      throw new Error("Impossible de générer un numéro de dossier unique après plusieurs tentatives.");
-    }
-
+    const totalPrice = calculateBookingPrice(safeEventType, safeExtras, settings);
     const newBooking = await prisma.booking.create({
       data: {
         dossierNum,
-        date: data.date,
-        month: data.month,
-        year: data.year,
-        slot: data.slot,
+        ...requestedSlot,
         status: "pending",
         name: safeName,
         phone: safePhone,
@@ -449,103 +408,26 @@ export async function createBookingAction(data: BookingData) {
         traiteur: legacyExtras.traiteur,
         autres: legacyExtras.autres,
         extrasData: toPrismaJson(safeExtras),
-        totalPrice: safeTotalPrice,
+        totalPrice,
+        remainingAmount: totalPrice,
       },
     });
 
-    revalidatePath("/(admin)/dashboard");
-    revalidatePath("/");
-
-    const notificationBooking = {
-      dossierNum: newBooking.dossierNum,
-      date: newBooking.date,
-      month: newBooking.month,
-      year: newBooking.year,
-      slot: newBooking.slot as "matinee" | "soiree",
-      name: newBooking.name,
-      phone: newBooking.phone,
-      eventType: newBooking.eventType,
-      specialNeeds: newBooking.specialNeeds || "",
-      extras: buildBookingExtras(newBooking),
-      totalPrice: newBooking.totalPrice || 0,
-    };
-    const publicBooking = toPublicAvailabilityEntry({
-      date: newBooking.date,
-      month: newBooking.month,
-      year: newBooking.year,
-      slot: newBooking.slot,
-      status: newBooking.status,
-      pendingCount: 1,
-    });
+    revalidateBookingPaths();
 
     try {
-      const settings = await getSettingsAction();
-      await sendBookingNotificationEmail(notificationBooking, settings);
+      await sendBookingNotificationEmail(toBookingRecord(newBooking), settings);
     } catch (emailError) {
       console.error("[Booking notification email Error]:", emailError);
     }
 
-    return {
-      success: true as const,
-      dossierNum: newBooking.dossierNum,
-      booking: publicBooking,
-    };
+    return { success: true as const, dossierNum: newBooking.dossierNum };
   } catch (error) {
     console.error("[Prisma createBookingAction Error]:", error);
-    return {
-      success: false as const,
-      error: getPublicCreateBookingError(error),
-    };
-  }
-}
-
-/**
- * Approve a pending booking (change status to 'confirmed').
- */
-export async function approveBookingAction(id: number) {
-  try {
-    await requireAdminSession();
-    assertPositiveInteger(id, "Réservation");
-    await ensureBookingExtrasColumn();
-
-    const existing = await prisma.booking.findUnique({
-      where: { id },
-    });
-
-    if (!existing) {
-      throw new Error("Réservation introuvable.");
-    }
-
-    if ((existing.advancePayment || 0) <= 0) {
-      throw new Error("Le montant d'avance est obligatoire avant de confirmer la réservation.");
-    }
-
-    const conflictingBooking = await prisma.booking.findFirst({
-      where: {
-        id: { not: id },
-        status: "confirmed",
-        date: existing.date,
-        month: existing.month,
-        year: existing.year,
-        slot: existing.slot,
-      },
-    });
-
-    if (conflictingBooking) {
-      throw new Error("Ce créneau est déjà confirmé pour un autre client.");
-    }
-
-    const updated = await prisma.booking.update({
-      where: { id },
-      data: { status: "confirmed" },
-    });
-
-    revalidatePath("/(admin)/dashboard");
-    revalidatePath("/");
-    return { success: true, id: updated.id };
-  } catch (error) {
-    console.error("[Prisma approveBookingAction Error]:", error);
-    throw new Error(getErrorMessage(error, "Échec de la validation de la réservation."));
+    return toActionFailure(
+      error,
+      "Impossible d'enregistrer la réservation pour le moment. Veuillez réessayer.",
+    );
   }
 }
 
@@ -562,8 +444,8 @@ export async function rejectBookingAction(id: number) {
       where: { id },
     });
 
-    if (!existing) {
-      throw new Error("Réservation introuvable.");
+    if (!existing || existing.status === DELETED_STATUS) {
+      throw new UserFacingError("Réservation introuvable.");
     }
 
     const timestamp = new Date().toISOString();
@@ -571,21 +453,20 @@ export async function rejectBookingAction(id: number) {
       where: { id },
       data: {
         status: "rejected",
-        adminNotes: `${existing?.adminNotes || ""}\n[${timestamp}] Demande refusée par l'administration.`.trim(),
+        adminNotes: `${existing.adminNotes || ""}\n[${timestamp}] Demande refusée par l'administration.`.trim(),
       },
     });
 
-    revalidatePath("/(admin)/dashboard");
-    revalidatePath("/");
-    return { success: true, id: updated.id };
+    revalidateBookingPaths();
+    return { success: true as const, booking: toBookingRecord(updated) };
   } catch (error) {
     console.error("[Prisma rejectBookingAction Error]:", error);
-    throw new Error("Échec du rejet de la réservation.");
+    return toActionFailure(error, "Échec du rejet de la réservation.");
   }
 }
 
 /**
- * Move a confirmed booking back to pending while preserving traceability.
+ * Move a confirmed or rejected booking back to pending while preserving traceability.
  */
 export async function cancelBookingAction(id: number) {
   try {
@@ -597,25 +478,48 @@ export async function cancelBookingAction(id: number) {
       where: { id },
     });
 
-    if (!existing) {
-      throw new Error("Réservation introuvable.");
+    if (!existing || existing.status === DELETED_STATUS) {
+      throw new UserFacingError("Réservation introuvable.");
     }
 
     const timestamp = new Date().toISOString();
+    const previousState = existing.status === "confirmed" ? "Réservation confirmée" : "Demande refusée";
     const updated = await prisma.booking.update({
       where: { id },
       data: {
         status: "pending",
-        adminNotes: `${existing.adminNotes || ""}\n[${timestamp}] Réservation confirmée remise en attente par l'administration.`.trim(),
+        adminNotes: `${existing.adminNotes || ""}\n[${timestamp}] ${previousState} remise en attente par l'administration.`.trim(),
       },
     });
 
-    revalidatePath("/(admin)/dashboard");
-    revalidatePath("/");
-    return { success: true, id: updated.id };
+    revalidateBookingPaths();
+    return { success: true as const, booking: toBookingRecord(updated) };
   } catch (error) {
     console.error("[Prisma cancelBookingAction Error]:", error);
-    throw new Error(getErrorMessage(error, "Échec de la remise en attente de la réservation."));
+    return toActionFailure(error, "Échec de la remise en attente de la réservation.");
+  }
+}
+
+/**
+ * Removes a refused request from the administration. Nothing is erased: the row is only marked.
+ */
+export async function deleteBookingAction(id: number) {
+  try {
+    await requireAdminSession();
+    assertPositiveInteger(id, "Réservation");
+
+    // The condition is part of the update: a request restored in the meantime is left alone.
+    const { count } = await prisma.booking.updateMany({
+      where: { id, status: { in: ["rejected", "cancelled"] } },
+      data: { status: DELETED_STATUS },
+    });
+    if (count === 0) throw new UserFacingError("Seule une demande refusée peut être supprimée.");
+
+    revalidateBookingPaths();
+    return { success: true as const, booking: null };
+  } catch (error) {
+    console.error("[Prisma deleteBookingAction Error]:", error);
+    return toActionFailure(error, "Échec de la suppression de la demande.");
   }
 }
 
@@ -634,7 +538,6 @@ export async function updateBookingAction(id: number, data: {
   extras?: BookingExtras;
   totalPrice?: number;
   advancePayment?: number;
-  remainingAmount?: number;
   adminNotes?: string;
   status?: BookingStatus;
 }) {
@@ -647,19 +550,19 @@ export async function updateBookingAction(id: number, data: {
       where: { id },
     });
 
-    if (!existing) {
-      throw new Error("Réservation introuvable.");
+    if (!existing || existing.status === DELETED_STATUS) {
+      throw new UserFacingError("Réservation introuvable.");
     }
 
     if (!data || typeof data !== "object") {
-      throw new Error("Données de réservation invalides.");
+      throw new UserFacingError("Données de réservation invalides.");
     }
 
     const updateData: Record<string, string | number | boolean | Prisma.InputJsonValue> = {};
     const nextDate = data.date ?? existing.date;
     const nextMonth = data.month ?? existing.month;
     const nextYear = data.year ?? existing.year;
-    validateBookingDate(nextDate, nextMonth, nextYear, { allowPast: true });
+    validateBookingDate(nextDate, nextMonth, nextYear, { allowPast: true, existingYear: existing.year });
     if (data.date !== undefined) updateData.date = data.date;
     if (data.month !== undefined) updateData.month = data.month;
     if (data.year !== undefined) updateData.year = data.year;
@@ -669,24 +572,28 @@ export async function updateBookingAction(id: number, data: {
     }
     if (data.name !== undefined) {
       const safeName = sanitizeText(data.name, 100);
-      if (!safeName) throw new Error("Nom invalide.");
+      if (!safeName) throw new UserFacingError("Nom invalide.");
       updateData.name = safeName;
     }
-    if (data.phone !== undefined) {
+    if (data.phone !== undefined && data.phone !== existing.phone) {
       const safePhone = sanitizeText(data.phone, 24);
       validatePhoneNumber(safePhone);
       updateData.phone = safePhone;
     }
     if (data.eventType !== undefined) {
       const safeEventType = sanitizeText(data.eventType, 80);
-      if (!safeEventType) throw new Error("Type d'événement invalide.");
+      if (!safeEventType) throw new UserFacingError("Type d'événement invalide.");
       updateData.eventType = safeEventType;
     }
     if (data.specialNeeds !== undefined) updateData.specialNeeds = sanitizeText(data.specialNeeds, 500);
     if (data.totalPrice !== undefined) updateData.totalPrice = sanitizeAmount(data.totalPrice);
     if (data.advancePayment !== undefined) updateData.advancePayment = sanitizeAmount(data.advancePayment);
-    if (data.remainingAmount !== undefined) updateData.remainingAmount = sanitizeAmount(data.remainingAmount);
-    if (data.adminNotes !== undefined) updateData.adminNotes = sanitizeText(data.adminNotes, 2000);
+    if (data.totalPrice !== undefined || data.advancePayment !== undefined) {
+      const total = data.totalPrice !== undefined ? sanitizeAmount(data.totalPrice) : existing.totalPrice;
+      const advance = data.advancePayment !== undefined ? sanitizeAmount(data.advancePayment) : existing.advancePayment;
+      updateData.remainingAmount = Math.max(0, total - advance);
+    }
+    if (data.adminNotes !== undefined) updateData.adminNotes = sanitizeText(data.adminNotes, MAX_ADMIN_NOTES_LENGTH);
     if (data.status !== undefined) {
       assertValidStatus(data.status);
       updateData.status = data.status;
@@ -704,25 +611,8 @@ export async function updateBookingAction(id: number, data: {
       nextYear !== existing.year ||
       nextSlot !== existing.slot;
 
-    if (nextStatus === "confirmed") {
-      if ((nextAdvancePayment || 0) <= 0) {
-        throw new Error("Le montant d'avance est obligatoire avant de confirmer la réservation.");
-      }
-
-      const conflictingBooking = await prisma.booking.findFirst({
-        where: {
-          id: { not: id },
-          status: "confirmed",
-          date: nextDate,
-          month: nextMonth,
-          year: nextYear,
-          slot: nextSlot,
-        },
-      });
-
-      if (conflictingBooking) {
-        throw new Error("Ce créneau est déjà confirmé pour un autre client.");
-      }
+    if (nextStatus === "confirmed" && (nextAdvancePayment || 0) <= 0) {
+      throw new UserFacingError("Le montant d'avance est obligatoire avant de confirmer la réservation.");
     }
 
     if (data.extras !== undefined) {
@@ -744,38 +634,24 @@ export async function updateBookingAction(id: number, data: {
       updateData.adminNotes = `${data.adminNotes !== undefined ? data.adminNotes.trim() : existing.adminNotes || ""}\n${trace}`.trim();
     }
 
-    const updated = await prisma.booking.update({
-      where: { id },
-      data: updateData,
-    });
+    const nextMainSlot = { date: nextDate, month: nextMonth, year: nextYear, slot: nextSlot };
+    const updated = nextStatus === "confirmed"
+      ? await withCalendarLock(async (tx) => {
+          // Read again under the lock: only a booking that still holds this slot skips the check.
+          const holdsSlot = await tx.booking.findFirst({
+            where: { id, status: "confirmed", ...nextMainSlot },
+            select: { id: true },
+          });
+          if (!holdsSlot) await assertMainSlotFree(tx, nextMainSlot, id);
+          return tx.booking.update({ where: { id }, data: updateData });
+        })
+      : await prisma.booking.update({ where: { id }, data: updateData });
 
-    revalidatePath("/(admin)/dashboard");
-    revalidatePath("/");
+    revalidateBookingPaths();
 
-    return {
-      success: true,
-      booking: {
-        id: updated.id,
-        dossierNum: updated.dossierNum,
-        date: updated.date,
-        month: updated.month,
-        year: updated.year,
-        slot: updated.slot as "matinee" | "soiree",
-        status: updated.status as BookingStatus,
-        name: updated.name,
-        phone: updated.phone,
-        eventType: updated.eventType,
-        specialNeeds: updated.specialNeeds || "",
-        extras: buildBookingExtras(updated),
-        totalPrice: updated.totalPrice,
-        advancePayment: updated.advancePayment,
-        remainingAmount: updated.remainingAmount,
-        adminNotes: updated.adminNotes || "",
-        createdAt: updated.createdAt.toISOString(),
-      }
-    };
+    return { success: true as const, booking: toBookingRecord(updated) };
   } catch (error) {
     console.error("[Prisma updateBookingAction Error]:", error);
-    throw new Error(getErrorMessage(error, "Échec de la mise à jour de la réservation."));
+    return toActionFailure(error, "Échec de la mise à jour de la réservation.");
   }
 }

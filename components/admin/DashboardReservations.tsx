@@ -7,10 +7,11 @@ import {
   CheckCircle2,
   Clock4,
   FilePenLine,
-  Filter,
   Loader2,
   Phone,
+  RotateCcw,
   Search,
+  Trash2,
   User,
   X,
 } from "lucide-react";
@@ -36,12 +37,14 @@ function formatReservationCreatedAt(value?: string) {
   }).format(date);
 }
 
-type DestructiveAction = "reject" | "cancel";
+type DestructiveAction = "reject" | "cancel" | "delete";
 
 interface PendingDestructiveAction {
   type: DestructiveAction;
   booking: Booking;
 }
+
+export type ReservationsTab = "pending" | "confirmed" | "rejected";
 
 export interface GroupedPendingBookings {
   date: number;
@@ -52,20 +55,23 @@ export interface GroupedPendingBookings {
 }
 
 interface DashboardReservationsProps {
-  activeTab: "pending" | "confirmed";
-  onTabChange: (tab: "pending" | "confirmed") => void;
+  activeTab: ReservationsTab;
+  onTabChange: (tab: ReservationsTab) => void;
   pendingCount: number;
   confirmedCount: number;
   groupedPendingBookings: GroupedPendingBookings[];
   confirmedBookings: Booking[];
+  rejectedBookings: Booking[];
   hasConfirmedBooking: (booking: Booking) => boolean;
+  isTakenByRamadan: (date: number, month: number, year: number, slot: Booking["slot"]) => boolean;
   getConfirmedBookingForSlot: (date: number, month: number, year: number, slot: Booking["slot"]) => Booking | undefined;
   getWaitingListForBooking: (booking: Booking) => Booking[];
   getExtraLabel: (key: string) => string;
   getExtraIcon: (key: string) => ReactNode;
   onOpenEdit: (booking: Booking, targetStatus?: Booking["status"]) => void;
-  onReject: (id: number) => Promise<void> | void;
-  onCancel: (id: number) => Promise<void> | void;
+  onReject: (id: number) => Promise<void>;
+  onRestore: (id: number) => Promise<void>;
+  onDelete: (id: number) => Promise<void>;
   onDownloadPdf: (booking: Booking) => void;
   onOpenContract: (booking: Booking) => void;
   generatingPdfId?: number | null;
@@ -78,26 +84,43 @@ export function DashboardReservations({
   confirmedCount,
   groupedPendingBookings,
   confirmedBookings,
+  rejectedBookings,
   hasConfirmedBooking,
+  isTakenByRamadan,
   getConfirmedBookingForSlot,
   getWaitingListForBooking,
   getExtraLabel,
   getExtraIcon,
   onOpenEdit,
   onReject,
-  onCancel,
+  onRestore,
+  onDelete,
   onDownloadPdf,
   onOpenContract,
   generatingPdfId,
 }: DashboardReservationsProps) {
   const [pendingAction, setPendingAction] = useState<PendingDestructiveAction | null>(null);
+  const [search, setSearch] = useState("");
+
+  const searchWords = normalizeOptionLabel(search).split(" ").filter(Boolean);
+  const matchesSearch = (booking: Booking) => {
+    if (searchWords.length === 0) return true;
+    const month = MONTH_NAMES_FR[booking.month ?? 4];
+    const text = normalizeOptionLabel(
+      `${booking.dossierNum} ${booking.name} ${booking.phone} ${booking.phone.replace(/\D/g, "")} ${booking.eventType} ${booking.date} ${month} ${booking.year ?? ""}`,
+    );
+    return searchWords.every((word) => text.includes(word));
+  };
+  const visibleGroups = groupedPendingBookings.filter((group) => group.bookings.some(matchesSearch));
 
   const handleConfirmDestructiveAction = async () => {
     if (!pendingAction) return;
     if (pendingAction.type === "reject") {
       await onReject(pendingAction.booking.id);
+    } else if (pendingAction.type === "delete") {
+      await onDelete(pendingAction.booking.id);
     } else {
-      await onCancel(pendingAction.booking.id);
+      await onRestore(pendingAction.booking.id);
     }
     setPendingAction(null);
   };
@@ -105,7 +128,7 @@ export function DashboardReservations({
   return (
     <>
       <div className="flex items-center justify-between gap-4 flex-wrap">
-        <div className="bg-white p-2 rounded-2xl border border-slate-200/60 shadow-sm inline-flex">
+        <div className="bg-white p-2 rounded-2xl border border-slate-200/60 shadow-sm flex flex-wrap">
           <button
             onClick={() => onTabChange("pending")}
             className={`flex items-center gap-2 px-6 py-2.5 rounded-xl font-bold text-sm transition-all ${
@@ -140,9 +163,37 @@ export function DashboardReservations({
               {confirmedCount}
             </span>
           </button>
+          <button
+            onClick={() => onTabChange("rejected")}
+            className={`flex items-center gap-2 px-6 py-2.5 rounded-xl font-bold text-sm transition-all ${
+              activeTab === "rejected"
+                ? "bg-rose-600 text-white shadow-md shadow-rose-600/20"
+                : "text-slate-500 hover:bg-slate-50 hover:text-slate-800"
+            }`}
+          >
+            <X size={16} />
+            <span>Refusées</span>
+            <span className={`ml-1 px-2 py-0.5 rounded-full text-[10px] font-mono ${
+              activeTab === "rejected" ? "bg-white/20 text-white" : "bg-slate-200 text-slate-600"
+            }`}>
+              {rejectedBookings.length}
+            </span>
+          </button>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="relative w-full sm:w-64">
+          <Search size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+          <input
+            type="search"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            aria-label="Rechercher une réservation"
+            placeholder="Nom, dossier, téléphone, date..."
+            className="w-full pl-9 pr-3 py-2.5 bg-white border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#C5A880]/20 focus:border-[#C5A880] shadow-sm transition-all"
+          />
+        </div>
+
+        <div className="hidden xl:flex items-center gap-3">
           <div className="flex items-center gap-2 bg-white rounded-xl px-3.5 py-2 border border-slate-200/60 shadow-sm">
             <div className="w-7 h-7 rounded-lg bg-amber-50 text-amber-500 flex items-center justify-center border border-amber-100">
               <Clock4 size={14} />
@@ -163,8 +214,11 @@ export function DashboardReservations({
       <div className="bg-white rounded-3xl border border-slate-200/60 shadow-[0_8px_30px_rgb(0,0,0,0.03)] overflow-hidden min-h-[500px]">
         {activeTab === "pending" && (
           <PendingBookings
-            groups={groupedPendingBookings}
+            groups={visibleGroups}
+            matchesSearch={matchesSearch}
+            isSearching={searchWords.length > 0}
             hasConfirmedBooking={hasConfirmedBooking}
+            isTakenByRamadan={isTakenByRamadan}
             getConfirmedBookingForSlot={getConfirmedBookingForSlot}
             getExtraLabel={getExtraLabel}
             getExtraIcon={getExtraIcon}
@@ -175,7 +229,8 @@ export function DashboardReservations({
 
         {activeTab === "confirmed" && (
           <ConfirmedBookings
-            bookings={confirmedBookings}
+            bookings={confirmedBookings.filter(matchesSearch)}
+            isSearching={searchWords.length > 0}
             getWaitingListForBooking={getWaitingListForBooking}
             getExtraLabel={getExtraLabel}
             getExtraIcon={getExtraIcon}
@@ -184,6 +239,16 @@ export function DashboardReservations({
             onDownloadPdf={onDownloadPdf}
             onOpenContract={onOpenContract}
             generatingPdfId={generatingPdfId}
+          />
+        )}
+
+        {activeTab === "rejected" && (
+          <RejectedBookings
+            bookings={rejectedBookings.filter(matchesSearch)}
+            isSearching={searchWords.length > 0}
+            onOpenEdit={onOpenEdit}
+            onRestore={onRestore}
+            onRequestDelete={(booking) => setPendingAction({ type: "delete", booking })}
           />
         )}
       </div>
@@ -199,7 +264,10 @@ export function DashboardReservations({
 
 function PendingBookings({
   groups,
+  matchesSearch,
+  isSearching,
   hasConfirmedBooking,
+  isTakenByRamadan,
   getConfirmedBookingForSlot,
   getExtraLabel,
   getExtraIcon,
@@ -207,7 +275,10 @@ function PendingBookings({
   onRequestReject,
 }: {
   groups: GroupedPendingBookings[];
+  matchesSearch: (booking: Booking) => boolean;
+  isSearching: boolean;
   hasConfirmedBooking: (booking: Booking) => boolean;
+  isTakenByRamadan: (date: number, month: number, year: number, slot: Booking["slot"]) => boolean;
   getConfirmedBookingForSlot: (date: number, month: number, year: number, slot: Booking["slot"]) => Booking | undefined;
   getExtraLabel: (key: string) => string;
   getExtraIcon: (key: string) => ReactNode;
@@ -216,13 +287,8 @@ function PendingBookings({
 }) {
   return (
     <div>
-      <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between bg-slate-50/50">
+      <div className="px-5 py-4 border-b border-slate-100 bg-slate-50/50">
         <h3 className="font-serif font-bold text-lg text-slate-900">Demandes de réservation reçues</h3>
-        <div className="flex gap-2">
-          <button className="p-2 text-slate-400 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors border border-slate-200 bg-white shadow-sm">
-            <Filter size={16} />
-          </button>
-        </div>
       </div>
 
       <div className="p-4">
@@ -231,7 +297,8 @@ function PendingBookings({
             {groups.map((group) => {
               const bookingMonth = MONTH_NAMES_FR[group.month];
               const confirmedBooking = getConfirmedBookingForSlot(group.date, group.month, group.year, group.slot);
-              const isConflictGroup = Boolean(confirmedBooking);
+              const isRamadanConflict = !confirmedBooking && isTakenByRamadan(group.date, group.month, group.year, group.slot);
+              const isConflictGroup = Boolean(confirmedBooking) || isRamadanConflict;
 
               return (
                 <div key={`${group.year}-${group.month}-${group.date}-${group.slot}`} className="relative">
@@ -280,9 +347,17 @@ function PendingBookings({
                     </div>
                   )}
 
+                  {isRamadanConflict && (
+                    <div className="ml-[54px] mb-3 rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs leading-relaxed text-amber-900 shadow-sm">
+                      <span className="font-bold uppercase tracking-wider">Créneau réservé pour Ramadan 2027.</span>{" "}
+                      Libérez-le dans la section Ramadan 2027 pour pouvoir accepter une de ces demandes.
+                    </div>
+                  )}
+
                   <div className="ml-7 border-l-2 border-[#C5A880]/20 pl-0 space-y-0">
                     {group.bookings.map((booking, queueIndex) => {
-                      const isConflict = hasConfirmedBooking(booking);
+                      if (!matchesSearch(booking)) return null;
+                      const isConflict = isRamadanConflict || hasConfirmedBooking(booking);
 
                       return (
                         <div key={booking.id} className="relative ml-3">
@@ -374,9 +449,11 @@ function PendingBookings({
             <div className="w-20 h-20 bg-slate-50 rounded-full flex items-center justify-center mb-4 border border-slate-100">
               <CheckCircle2 size={32} className="text-slate-300" />
             </div>
-            <h4 className="text-lg font-bold text-slate-900 mb-1">Aucune nouvelle demande</h4>
+            <h4 className="text-lg font-bold text-slate-900 mb-1">{isSearching ? "Aucun résultat" : "Aucune nouvelle demande"}</h4>
             <p className="text-slate-500 text-sm max-w-sm">
-              Toutes les demandes ont été traitées. Les nouvelles demandes de réservation apparaîtront ici.
+              {isSearching
+                ? "Aucune demande en attente ne correspond à votre recherche."
+                : "Toutes les demandes ont été traitées. Les nouvelles demandes de réservation apparaîtront ici."}
             </p>
           </div>
         )}
@@ -387,6 +464,7 @@ function PendingBookings({
 
 function ConfirmedBookings({
   bookings,
+  isSearching,
   getWaitingListForBooking,
   getExtraLabel,
   getExtraIcon,
@@ -397,6 +475,7 @@ function ConfirmedBookings({
   generatingPdfId,
 }: {
   bookings: Booking[];
+  isSearching: boolean;
   getWaitingListForBooking: (booking: Booking) => Booking[];
   getExtraLabel: (key: string) => string;
   getExtraIcon: (key: string) => ReactNode;
@@ -410,14 +489,6 @@ function ConfirmedBookings({
     <div>
       <div className="p-6 border-b border-slate-100 flex items-center justify-between bg-slate-50/50">
         <h3 className="font-serif font-bold text-lg text-slate-900">Réservations Confirmées</h3>
-        <div className="relative">
-          <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            placeholder="Rechercher un dossier..."
-            className="pl-9 pr-4 py-2 bg-white border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-[#C5A880]/20 focus:border-[#C5A880] w-64 shadow-sm transition-all"
-          />
-        </div>
       </div>
 
       <div className="overflow-x-auto">
@@ -574,8 +645,10 @@ function ConfirmedBookings({
                   <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-slate-50 border border-slate-100 mb-4 text-slate-300">
                     <CalendarCheck size={28} />
                   </div>
-                  <h4 className="text-base font-bold text-slate-900 mb-1">Aucune réservation confirmée</h4>
-                  <p className="text-slate-500 text-sm">Acceptez des demandes pour les voir apparaître ici.</p>
+                  <h4 className="text-base font-bold text-slate-900 mb-1">{isSearching ? "Aucun résultat" : "Aucune réservation confirmée"}</h4>
+                  <p className="text-slate-500 text-sm">
+                    {isSearching ? "Aucune réservation confirmée ne correspond à votre recherche." : "Acceptez des demandes pour les voir apparaître ici."}
+                  </p>
                 </td>
               </tr>
             )}
@@ -585,6 +658,101 @@ function ConfirmedBookings({
     </div>
   );
 }
+
+function RejectedBookings({
+  bookings,
+  isSearching,
+  onOpenEdit,
+  onRestore,
+  onRequestDelete,
+}: {
+  bookings: Booking[];
+  isSearching: boolean;
+  onOpenEdit: (booking: Booking) => void;
+  onRestore: (id: number) => Promise<void>;
+  onRequestDelete: (booking: Booking) => void;
+}) {
+  const [restoringId, setRestoringId] = useState<number | null>(null);
+
+  const handleRestore = async (id: number) => {
+    setRestoringId(id);
+    await onRestore(id);
+    setRestoringId(null);
+  };
+
+  return (
+    <div>
+      <div className="px-5 py-4 border-b border-slate-100 bg-slate-50/50">
+        <h3 className="font-serif font-bold text-lg text-slate-900">Demandes refusées</h3>
+        <p className="mt-1 text-xs text-slate-500">Vous pouvez remettre ces dossiers en attente, ou les supprimer de la liste.</p>
+      </div>
+
+      {bookings.length > 0 ? (
+        <ul className="divide-y divide-slate-100">
+          {bookings.map((booking) => (
+            <li key={booking.id} className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
+              <div className="min-w-0 text-sm">
+                <p className="font-bold text-slate-900">{booking.name}</p>
+                <p className="mt-0.5 text-slate-500">
+                  {booking.date} {MONTH_NAMES_FR[booking.month ?? 4]} {booking.year} · {booking.slot === "matinee" ? "Matinée" : "Soirée"} · {booking.eventType}
+                </p>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  <span className="font-mono">{booking.dossierNum}</span> · <a href={`tel:${booking.phone}`} className="font-mono underline">{booking.phone}</a> · reçue le {formatReservationCreatedAt(booking.createdAt)}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={() => onOpenEdit(booking)}
+                  className="rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-xs font-bold text-slate-600 shadow-sm transition-colors hover:bg-slate-200"
+                >
+                  Voir détails
+                </button>
+                <button
+                  onClick={() => handleRestore(booking.id)}
+                  disabled={restoringId === booking.id}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#ba9d75] bg-[#C5A880] px-3 py-2 text-xs font-bold text-white shadow-sm transition-colors hover:bg-[#b59870] disabled:opacity-60"
+                >
+                  {restoringId === booking.id ? <Loader2 size={13} className="animate-spin" /> : <RotateCcw size={13} />}
+                  Remettre en attente
+                </button>
+                <button
+                  onClick={() => onRequestDelete(booking)}
+                  disabled={restoringId === booking.id}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-100 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-600 shadow-sm transition-colors hover:bg-rose-100 disabled:opacity-60"
+                >
+                  <Trash2 size={13} />
+                  Supprimer
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="px-6 py-20 text-center text-sm text-slate-500">
+          {isSearching ? "Aucune demande refusée ne correspond à votre recherche." : "Aucune demande refusée."}
+        </p>
+      )}
+    </div>
+  );
+}
+
+const DIALOG_TEXTS: Record<DestructiveAction, { title: string; confirmLabel: string; consequence: string }> = {
+  reject: {
+    title: "Refuser cette demande ?",
+    confirmLabel: "Oui, refuser la demande",
+    consequence: "La demande ne sera plus affichée dans les nouvelles demandes. Le dossier sera conservé dans l'onglet Refusées et pourra être remis en attente.",
+  },
+  cancel: {
+    title: "Remettre cette réservation en attente ?",
+    confirmLabel: "Oui, remettre en attente",
+    consequence: "La réservation quittera les confirmations et reviendra dans les nouvelles demandes, avec son dossier conservé.",
+  },
+  delete: {
+    title: "Supprimer cette demande ?",
+    confirmLabel: "Oui, supprimer la demande",
+    consequence: "La demande disparaîtra de l'administration. Vous ne pourrez plus la consulter ni la remettre en attente.",
+  },
+};
 
 function DestructiveActionDialog({
   action,
@@ -601,12 +769,7 @@ function DestructiveActionDialog({
   const { booking, type } = action;
   const bookingMonth = booking.month !== undefined ? MONTH_NAMES_FR[booking.month] : "Mai";
   const bookingYear = booking.year !== undefined ? booking.year : 2026;
-  const isReject = type === "reject";
-  const title = isReject ? "Refuser cette demande ?" : "Remettre cette réservation en attente ?";
-  const confirmLabel = isReject ? "Oui, refuser la demande" : "Oui, remettre en attente";
-  const consequence = isReject
-    ? "La demande ne sera plus affichée dans les nouvelles demandes. Le dossier sera conservé en archive interne pour la traçabilité."
-    : "La réservation quittera les confirmations et reviendra dans les nouvelles demandes, avec son dossier conservé.";
+  const { title, confirmLabel, consequence } = DIALOG_TEXTS[type];
 
   const handleConfirm = async () => {
     setIsProcessing(true);

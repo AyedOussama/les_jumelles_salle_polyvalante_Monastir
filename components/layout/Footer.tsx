@@ -20,7 +20,7 @@ export default function Footer() {
         <div className="space-y-6">
           <div className="flex items-center gap-3">
             <div className="shrink-0">
-              <Image src="/logo.png" alt="Logo Les Jumelles Monastir" width={64} height={52} className="object-contain drop-shadow-sm" />
+              <Image src="/logo.png" alt="Logo Les Jumelles Monastir" width={64} height={51} className="object-contain drop-shadow-sm" />
             </div>
             
             <div>
@@ -112,7 +112,8 @@ export default function Footer() {
 
       {/* Copyright */}
       <div className="max-w-7xl mx-auto px-6 md:px-12 flex justify-center items-center border-t border-slate-200/40 pt-8 text-xs text-slate-400 font-light">
-        <p className="text-center">
+        {/* The page may have been built the previous year. */}
+        <p className="text-center" suppressHydrationWarning>
           © {currentYear} Salle de Fêtes Les Jumelles Monastir. Tous droits réservés.
         </p>
       </div>

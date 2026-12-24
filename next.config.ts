@@ -27,6 +27,8 @@ const nextConfig: NextConfig = {
     "/api/admin/bookings/*/contrat": ["./public/fonts/*.ttf", "./public/contract/frame.png"],
   },
   images: {
+    // 85 is used by the large home page photo.
+    qualities: [75, 85],
     remotePatterns: [
       {
         protocol: "https",

@@ -56,6 +56,20 @@ interface SettingsPanelProps {
   onSettingsPersisted: (settings: SystemSettings) => void;
 }
 
+/** A photo action only changes photos: texts and prices being edited stay as they are. */
+function mergePersistedImages(current: SystemSettings | null, persisted: SystemSettings): SystemSettings {
+  if (!current) return persisted;
+
+  return {
+    ...current,
+    siteImages: persisted.siteImages,
+    packs: current.packs.map((pack) => {
+      const persistedPack = persisted.packs.find((item) => item.id === pack.id);
+      return persistedPack ? { ...pack, images: persistedPack.images } : pack;
+    }),
+  };
+}
+
 export function SettingsPanel({
   settings,
   setSettings,
@@ -220,8 +234,9 @@ export function SettingsPanel({
     try {
       const result = await uploadSiteImageAction(slot, formData);
       if (result.success && result.settings) {
-        setSettings(result.settings);
-        onSettingsPersisted(result.settings);
+        const persistedSettings = result.settings;
+        setSettings((current) => mergePersistedImages(current, persistedSettings));
+        onSettingsPersisted(persistedSettings);
       } else {
         toast.error(result.error || "Impossible d'uploader cette image.");
       }
@@ -243,8 +258,9 @@ export function SettingsPanel({
     try {
       const result = await uploadPackImageAction(packId, formData);
       if (result.success && result.settings) {
-        setSettings(result.settings);
-        onSettingsPersisted(result.settings);
+        const persistedSettings = result.settings;
+        setSettings((current) => mergePersistedImages(current, persistedSettings));
+        onSettingsPersisted(persistedSettings);
       } else {
         toast.error(result.error || "Impossible d'ajouter cette photo.");
       }
@@ -265,8 +281,9 @@ export function SettingsPanel({
     try {
       const result = await deleteSiteImageAction(slot);
       if (result.success && result.settings) {
-        setSettings(result.settings);
-        onSettingsPersisted(result.settings);
+        const persistedSettings = result.settings;
+        setSettings((current) => mergePersistedImages(current, persistedSettings));
+        onSettingsPersisted(persistedSettings);
       } else {
         toast.error(result.error || "Impossible de supprimer cette photo.");
       }

@@ -9,7 +9,9 @@ import { useBookings } from "@/lib/context/BookingContext";
 import { useToast } from "@/lib/context/ToastContext";
 import { getSettingsAction } from "@/app/actions/settings";
 import type { SystemSettings } from "@/app/actions/settings";
+import { calculateBookingPrice, getExtraPrice as getConfiguredExtraPrice, getPackPrice as getConfiguredPackPrice } from "@/lib/pricing";
 import { scrollToSection } from "@/lib/scrollUtils";
+import { useIsClient } from "@/lib/useIsClient";
 import SlotCard from "./SlotCard";
 
 const MONTH_NAMES_FR = [
@@ -17,7 +19,25 @@ const MONTH_NAMES_FR = [
   "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre"
 ];
 
+/** Choices of an empty form, taken from the packages and options configured by the manager. */
+function getInitialChoices(settings: SystemSettings | null) {
+  const extraKeys = settings?.extras
+    ? Object.keys(settings.extras)
+    : ["decoration", "sonorisation", "climatisation", "traiteur", "autres"];
+
+  return {
+    eventType: settings?.packs?.[0]?.title ?? "Mariage",
+    extras: Object.fromEntries(extraKeys.map((key) => [key, false])) as Record<string, boolean>,
+  };
+}
+
 export default function BookingEngine(): React.ReactElement {
+  // The calendar depends on today's date, which the prepared HTML cannot know.
+  const isClient = useIsClient();
+  return isClient ? <BookingSteps /> : <div className="min-h-[820px]" aria-busy="true" />;
+}
+
+function BookingSteps(): React.ReactElement {
   const { availability, addBooking } = useBookings();
   const toast = useToast();
   const [settings, setSettings] = useState<SystemSettings | null>(null);
@@ -40,35 +60,22 @@ export default function BookingEngine(): React.ReactElement {
   const [formData, setFormData] = useState({
     name: "",
     phone: "",
-    eventType: "Mariage",
+    eventType: getInitialChoices(null).eventType,
     specialNeeds: "",
   });
 
   const [customEventType, setCustomEventType] = useState("");
 
-  const [extras, setExtras] = useState<Record<string, boolean>>({
-    decoration: false,
-    sonorisation: false,
-    climatisation: false,
-    traiteur: false,
-    autres: false,
-  });
+  const [extras, setExtras] = useState(() => getInitialChoices(null).extras);
 
   useEffect(() => {
     async function loadSettings() {
       try {
         const s = await getSettingsAction();
+        const choices = getInitialChoices(s);
         setSettings(s);
-        if (s?.extras) {
-          const initExtras: Record<string, boolean> = {};
-          Object.keys(s.extras).forEach((key) => {
-            initExtras[key] = false;
-          });
-          setExtras(initExtras);
-        }
-        if (s?.packs?.length > 0) {
-          setFormData((prev) => ({ ...prev, eventType: s.packs[0].title }));
-        }
+        setExtras(choices.extras);
+        setFormData((prev) => ({ ...prev, eventType: choices.eventType }));
       } catch (err) {
         console.error("Failed to load settings in BookingEngine:", err);
       }
@@ -76,36 +83,9 @@ export default function BookingEngine(): React.ReactElement {
     loadSettings();
   }, []);
 
-  const getPackPrice = () => {
-    if (formData.eventType === "Autre") return 0;
-    if (!settings) {
-      if (formData.eventType === "Mariage") return 3000;
-      if (formData.eventType === "Fiançailles") return 2000;
-      if (formData.eventType === "Séminaire") return 1500;
-      return 2000;
-    }
-    const matchedPack = settings.packs.find((p) =>
-      p.title === formData.eventType ||
-      p.title.toLowerCase() === formData.eventType.toLowerCase() ||
-      p.title.toLowerCase().includes(formData.eventType.toLowerCase()) ||
-      formData.eventType.toLowerCase().includes(p.title.toLowerCase())
-    );
-    return matchedPack ? matchedPack.basePrice : 2000;
-  };
-
-  const getExtraPrice = (key: string) => {
-    if (!settings) {
-      const defaultPrices: Record<string, number> = {
-        decoration: 500,
-        sonorisation: 400,
-        climatisation: 250,
-        traiteur: 1000,
-        autres: 150
-      };
-      return defaultPrices[key] || 0;
-    }
-    return settings.extras[key]?.price || 0;
-  };
+  const submittedEventType = formData.eventType === "Autre" ? `Autre: ${customEventType.trim()}` : formData.eventType;
+  const getPackPrice = () => getConfiguredPackPrice(submittedEventType, settings);
+  const getExtraPrice = (key: string) => getConfiguredExtraPrice(key, settings);
 
   const getExtraLabel = (key: string) => {
     if (!settings) {
@@ -123,15 +103,8 @@ export default function BookingEngine(): React.ReactElement {
 
   const selectedExtras = Object.entries(extras).filter((entry) => entry[1]);
 
-  const calculateTotalPrice = () => {
-    let sum = getPackPrice();
-    Object.entries(extras).forEach(([key, isSelected]) => {
-      if (isSelected) {
-        sum += getExtraPrice(key);
-      }
-    });
-    return sum;
-  };
+  // Shown as an estimate: the server computes it again with the same function.
+  const calculateTotalPrice = () => calculateBookingPrice(submittedEventType, extras, settings);
 
   // Calendar Math Calculations
   const currentYear = currentDate.getFullYear();
@@ -253,10 +226,9 @@ export default function BookingEngine(): React.ReactElement {
         slot: selectedSlot,
         name: formData.name,
         phone: formData.phone,
-        eventType: formData.eventType === "Autre" ? `Autre: ${customEventType}` : formData.eventType,
+        eventType: submittedEventType,
         specialNeeds: formData.specialNeeds.trim(),
         extras: mappedExtrasForDb,
-        totalPrice: calculateTotalPrice(),
       });
 
       setDossierNum(generatedCode);
@@ -280,10 +252,10 @@ export default function BookingEngine(): React.ReactElement {
           <CheckCircle2 size={44} />
         </div>
 
-        <h3 className="text-3xl font-serif text-slate-900 mb-3 font-bold">Demande Confirmée !</h3>
+        <h3 className="text-3xl font-serif text-slate-900 mb-3 font-bold">Demande envoyée !</h3>
 
         <p className="text-slate-600 mb-8 max-w-md mx-auto text-sm md:text-base font-light leading-relaxed">
-          Votre créneau a été temporairement bloqué. Notre direction va vous contacter au <strong>{formData.phone}</strong> sous 24h pour finaliser le contrat.
+          Votre demande est enregistrée et reste en attente de validation. Notre direction va vous contacter au <strong>{formData.phone}</strong> sous 24h pour confirmer le créneau et finaliser le contrat.
         </p>
 
         <div className="bg-[#FCFAF7] border border-dashed border-slate-200 rounded-2xl p-6 md:p-8 max-w-sm mx-auto mb-8 text-left shadow-md">
@@ -309,9 +281,10 @@ export default function BookingEngine(): React.ReactElement {
               setActiveStep(1);
               setSelectedDate(null);
               setSelectedSlot(null);
-              setFormData({ name: "", phone: "", eventType: "Mariage", specialNeeds: "" });
+              const choices = getInitialChoices(settings);
+              setFormData({ name: "", phone: "", eventType: choices.eventType, specialNeeds: "" });
               setCustomEventType("");
-              setExtras({ decoration: false, sonorisation: false, climatisation: false, traiteur: false, autres: false });
+              setExtras(choices.extras);
             }}
             className="text-[#C5A880] hover:text-[#b2936a] text-sm font-bold tracking-wide underline cursor-pointer hover:scale-105 transition-all duration-300"
           >
@@ -546,7 +519,7 @@ export default function BookingEngine(): React.ReactElement {
       {/* STEP 2: SLOT SELECT */}
       <div
         id="step-2"
-        className={`transition-all duration-500 ${activeStep >= 2 ? "opacity-100 scale-100 max-h-[800px]" : "opacity-0 scale-95 max-h-0 pointer-events-none overflow-hidden"
+        className={`transition-all duration-500 ${activeStep >= 2 ? "opacity-100 scale-100 max-h-[4000px]" : "opacity-0 scale-95 max-h-0 pointer-events-none overflow-hidden"
           }`}
       >
         <div className="bg-white border border-slate-200/60 backdrop-blur-md rounded-3xl p-6 md:p-8 shadow-md relative">
@@ -594,7 +567,7 @@ export default function BookingEngine(): React.ReactElement {
       {/* STEP 3: FORM */}
       <div
         id="step-3"
-        className={`transition-all duration-500 ${activeStep >= 3 ? "opacity-100 scale-100 max-h-[1000px]" : "opacity-0 scale-95 max-h-0 pointer-events-none overflow-hidden"
+        className={`transition-all duration-500 ${activeStep >= 3 ? "opacity-100 scale-100 max-h-[4000px]" : "opacity-0 scale-95 max-h-0 pointer-events-none overflow-hidden"
           }`}
       >
         <div className="bg-white border border-slate-200/60 backdrop-blur-md rounded-3xl p-6 md:p-8 shadow-md relative">
@@ -733,7 +706,7 @@ export default function BookingEngine(): React.ReactElement {
       {/* STEP 4: EXTRAS */}
       <div
         id="step-4"
-        className={`transition-all duration-500 ${activeStep >= 4 ? "opacity-100 scale-100 max-h-[1000px]" : "opacity-0 scale-95 max-h-0 pointer-events-none overflow-hidden"
+        className={`transition-all duration-500 ${activeStep >= 4 ? "opacity-100 scale-100 max-h-[4000px]" : "opacity-0 scale-95 max-h-0 pointer-events-none overflow-hidden"
           }`}
       >
         <div className="bg-white border border-slate-200/60 backdrop-blur-md rounded-3xl p-6 md:p-8 shadow-md relative">
@@ -817,7 +790,7 @@ export default function BookingEngine(): React.ReactElement {
       {/* STEP 5: REVIEW SUMMARY */}
       <div
         id="step-5"
-        className={`transition-all duration-700 ${activeStep >= 5 ? "opacity-100 scale-100 max-h-[1200px]" : "opacity-0 scale-95 max-h-0 pointer-events-none overflow-hidden"
+        className={`transition-all duration-700 ${activeStep >= 5 ? "opacity-100 scale-100 max-h-[4000px]" : "opacity-0 scale-95 max-h-0 pointer-events-none overflow-hidden"
           }`}
       >
         <div className="bg-gradient-to-br from-white to-[#FCFAF7] border border-[#C5A880]/30 rounded-3xl p-6 md:p-8 shadow-xl relative animate-in zoom-in-95 duration-500">
@@ -877,7 +850,7 @@ export default function BookingEngine(): React.ReactElement {
                 <span className="text-[10px] text-slate-400 font-bold uppercase tracking-[0.2em] mb-1.5 block">
                   Événement & Besoins Spécifiques
                 </span>
-                <p className="text-slate-800 font-bold text-sm mb-1">{formData.eventType}</p>
+                <p className="text-slate-800 font-bold text-sm mb-1">{submittedEventType}</p>
                 {formData.specialNeeds ? (
                   <p className="text-slate-500 text-xs font-light flex items-start gap-1">
                     <Info size={13} className="mt-0.5 text-[#C5A880] shrink-0" />
@@ -919,7 +892,7 @@ export default function BookingEngine(): React.ReactElement {
               <div className="bg-gradient-to-b from-[#FCFAF7] to-white border border-[#C5A880]/30 rounded-2xl p-5 shadow-[0_4px_20px_rgba(197,168,128,0.03)]">
                 <div className="flex justify-between items-center text-sm mb-3">
                   <span className="text-slate-600 font-light">
-                    Pack de Base ({formData.eventType === "Autre" ? `Autre: ${customEventType}` : formData.eventType}) :
+                    Pack de Base ({submittedEventType}) :
                   </span>
                   <span className="text-slate-900 font-serif font-semibold">
                     {formData.eventType === "Autre" ? "Sur devis spécifique" : `${getPackPrice().toLocaleString("fr-FR")} DT`}

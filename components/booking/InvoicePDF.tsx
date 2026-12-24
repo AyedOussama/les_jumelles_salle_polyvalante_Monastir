@@ -2,6 +2,7 @@ import { Document, Page, Text, View, StyleSheet, Image } from '@react-pdf/render
 import { SITE_CONFIG } from '@/lib/constants';
 import type { SystemSettings } from '@/app/actions/settings';
 import {
+  getExtraDisplayLabel,
   hydrateExtrasFromOptionLabels,
   normalizeOptionLabel,
   splitBookingSpecialNeeds,
@@ -312,10 +313,10 @@ export function InvoicePDF({ booking, settings, logoSrc }: InvoicePDFProps) {
     .filter(([, selected]) => selected)
     .map(([key]) => key);
   const selectedExtraLabels = new Set(
-    selectedExtraKeys.map((key) => normalizeOptionLabel(extraLabels[key] || key)),
+    selectedExtraKeys.map((key) => normalizeOptionLabel(extraLabels[key] || getExtraDisplayLabel(key))),
   );
   const extrasList = Array.from(new Set([...Object.keys(extraLabels), ...selectedExtraKeys])).map((key) => ({
-    label: extraLabels[key] || key,
+    label: extraLabels[key] || getExtraDisplayLabel(key),
     selected: !!hydratedExtras[key]
   })).concat(
     optionLabels

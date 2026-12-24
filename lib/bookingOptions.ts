@@ -73,3 +73,36 @@ export function hydrateExtrasFromOptionLabels(
 
   return hydratedExtras;
 }
+
+const DEFAULT_EXTRA_LABELS: Record<string, string> = {
+  decoration: "Décoration",
+  sonorisation: "Sonorisation",
+  climatisation: "Climatisation",
+  traiteur: "Traiteur",
+  autres: "Demande spécifique",
+};
+
+/** Label of an option, including one deleted from the settings after being booked. */
+export function getExtraDisplayLabel(key: string, availableExtras?: ExtraSettings | null) {
+  return availableExtras?.[key]?.label || DEFAULT_EXTRA_LABELS[key] || "Option retirée du catalogue";
+}
+
+const STANDARD_EVENT_TYPES = [
+  "Mariage",
+  "Fiançailles",
+  "Outia",
+  "Henna Sghira",
+  "Henna Kbira",
+  "T'hour",
+  "Cocktail / réception",
+  "Fête École / Garderie",
+  "Spectacle / Gala",
+  "Réunion / Séminaire / Conférence",
+  "Événement associatif (forum.. )",
+  "Autre événement",
+];
+
+/** The current value always comes first, so that opening a booking never changes its event. */
+export function getEventTypeOptions(currentEventType: string, packTitles: string[] = []) {
+  return Array.from(new Set([currentEventType, ...packTitles, ...STANDARD_EVENT_TYPES])).filter(Boolean);
+}

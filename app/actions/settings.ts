@@ -6,7 +6,8 @@ import crypto from "crypto";
 import { revalidatePath } from "next/cache";
 import type { Prisma } from "@/lib/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
-import { checkAdminSession } from "./auth";
+import { toActionFailure } from "@/lib/server/errors";
+import { checkAdminSession, requireAdminSession } from "./auth";
 
 const SETTINGS_FILE_PATH = path.join(process.cwd(), "lib", "data", "settings.json");
 const SETTINGS_DB_KEY = "site-settings";
@@ -401,27 +402,49 @@ async function persistSettings(settings: SystemSettings) {
 }
 
 /**
+ * Lit toujours la base, sans cache ni valeurs de secours. Obligatoire avant toute
+ * modification : partir d'une copie périmée ou des valeurs d'origine effacerait les
+ * vrais tarifs. Une base illisible provoque donc une erreur au lieu d'une écriture.
+ */
+async function readCurrentSettings(): Promise<SystemSettings> {
+  let settings = await readSettingsFromDatabase();
+
+  if (!settings) {
+    settings = await readSeedSettings();
+    await prisma.appSetting.upsert({
+      where: { key: SETTINGS_DB_KEY },
+      update: {}, // Never replaces settings saved in the meantime.
+      create: { key: SETTINGS_DB_KEY, value: toPrismaJson(settings) },
+    });
+  }
+
+  setCachedSettings(settings);
+  return settings;
+}
+
+/**
  * Lit les configurations administratives depuis PostgreSQL.
  */
 export async function getSettingsAction(): Promise<SystemSettings> {
   try {
-    const cached = getCachedSettings();
-    if (cached) {
-      return cached;
-    }
-
-    const storedSettings = await readSettingsFromDatabase();
-    if (storedSettings) {
-      setCachedSettings(storedSettings);
-      return storedSettings;
-    }
-
-    const seedSettings = await readSeedSettings();
-    await persistSettings(seedSettings);
-    return seedSettings;
+    return getCachedSettings() ?? await readCurrentSettings();
   } catch (error) {
     console.error("[Prisma getSettingsAction Error]:", error);
-    return readSeedSettings();
+    // The last known settings, even expired, are closer to the truth than the initial ones.
+    return cachedSettings?.value ?? readSeedSettings();
+  }
+}
+
+/**
+ * Paramètres pour l'écran de modification : les vraies valeurs, ou une erreur.
+ */
+export async function getAdminSettingsAction() {
+  try {
+    await requireAdminSession();
+    return { success: true as const, settings: await readCurrentSettings() };
+  } catch (error) {
+    console.error("[Prisma getAdminSettingsAction Error]:", error);
+    return toActionFailure(error, "Impossible de charger les paramètres de la salle.");
   }
 }
 
@@ -614,7 +637,7 @@ export async function uploadSiteImageAction(slot: string, formData: FormData) {
 
     const file = await validateImageFile(formData.get("file"));
 
-    const currentSettings = await getSettingsAction();
+    const currentSettings = await readCurrentSettings();
     const previousImage = resolveSiteImage(currentSettings, slot);
     const uploadedImage = await uploadCloudinaryImage(file);
     const nextImage: SiteImage = {
@@ -653,11 +676,11 @@ export async function uploadPackImageAction(packId: number, formData: FormData) 
     }
 
     const file = await validateImageFile(formData.get("file"));
-    const currentSettings = await getSettingsAction();
+    const currentSettings = await readCurrentSettings();
     const pack = currentSettings.packs.find((item) => item.id === packId);
 
     if (!pack) {
-      throw new Error("Formule introuvable.");
+      throw new Error("Cette formule n'est pas encore enregistrée. Sauvegardez les paramètres, puis ajoutez la photo.");
     }
 
     const uploadedImage = await uploadCloudinaryImage(file);
@@ -702,7 +725,7 @@ export async function deleteSiteImageAction(slot: string) {
 
     const packId = Number(first);
     const imageIndex = Number(second);
-    const currentSettings = await getSettingsAction();
+    const currentSettings = await readCurrentSettings();
     const pack = currentSettings.packs.find((item) => item.id === packId);
     const previousImage = pack?.images?.[imageIndex];
 

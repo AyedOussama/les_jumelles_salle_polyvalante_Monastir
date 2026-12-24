@@ -49,7 +49,7 @@ export default function AdminLoginPage() {
         {/* Logo and Brand */}
         <div className="text-center mb-8">
           <div className="flex items-center justify-center gap-3 mb-6">
-            <Image src="/logo.png" alt="Logo Les Jumelles" width={64} height={52} className="object-contain drop-shadow-sm" />
+            <Image src="/logo.png" alt="Logo Les Jumelles" width={64} height={51} className="object-contain drop-shadow-sm" />
             <div className="text-left">
               <span className="text-xl font-serif font-bold tracking-[0.18em] uppercase block leading-none text-slate-900">
                 Les Jumelles

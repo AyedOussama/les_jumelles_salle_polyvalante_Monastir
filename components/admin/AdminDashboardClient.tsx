@@ -3,26 +3,33 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ClipboardCheck, Loader2, Sparkles, Speaker, Utensils, Wind } from "lucide-react";
-import { useBookings } from "@/lib/context/BookingContext";
+import { SessionExpiredError, useBookings } from "@/lib/context/BookingContext";
 import { useToast } from "@/lib/context/ToastContext";
 import type { Booking } from "@/lib/context/BookingContext";
 import { checkAdminSession, logoutAdmin } from "@/app/actions/auth";
-import { getSettingsAction, updateSettingsAction } from "@/app/actions/settings";
+import { getAdminSettingsAction, updateSettingsAction } from "@/app/actions/settings";
 import type { SystemSettings } from "@/app/actions/settings";
 import { AdminHeader } from "@/components/admin/AdminHeader";
-import { AdminSidebar } from "@/components/admin/AdminSidebar";
+import { AdminMobileNav, AdminSidebar, type AdminView } from "@/components/admin/AdminSidebar";
 import { DashboardReservations } from "@/components/admin/DashboardReservations";
-import type { GroupedPendingBookings } from "@/components/admin/DashboardReservations";
+import type { GroupedPendingBookings, ReservationsTab } from "@/components/admin/DashboardReservations";
 import { EditBookingModal } from "@/components/admin/EditBookingModal";
 import { ContractModal } from "@/components/admin/ContractModal";
 import { SettingsPanel } from "@/components/admin/SettingsPanel";
+import { RamadanAdminPanel } from "@/components/ramadan/RamadanAdminPanel";
+import { useRamadanAdmin } from "@/components/ramadan/useRamadanAdmin";
+import ramadanStyles from "@/components/ramadan/ramadan.module.css";
+import { getExtraDisplayLabel } from "@/lib/bookingOptions";
 
 export function AdminDashboardClient() {
-  const { bookings, rejectBooking, cancelBooking, updateBooking, loadAdminBookings } = useBookings();
+  const { bookings, availability, rejectBooking, cancelBooking, deleteBooking, updateBooking, loadAdminBookings, refreshAvailability } = useBookings();
   const toast = useToast();
   const [isAuth, setIsAuth] = useState<boolean | null>(null);
-  const [activeTab, setActiveTab] = useState<"pending" | "confirmed">("pending");
-  const [activeView, setActiveView] = useState<"dashboard" | "settings">("dashboard");
+  const [loadError, setLoadError] = useState("");
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const ramadan = useRamadanAdmin(isAuth === true);
+  const [activeTab, setActiveTab] = useState<ReservationsTab>("pending");
+  const [activeView, setActiveView] = useState<AdminView>("dashboard");
   const [activeSettingsSection, setActiveSettingsSection] = useState<"packs" | "extras" | "about" | "photos">("packs");
   const [activePackId, setActivePackId] = useState<string | null>(null);
   const [settings, setSettings] = useState<SystemSettings | null>(null);
@@ -50,6 +57,38 @@ export function AdminDashboardClient() {
     activeView === "settings" &&
     Boolean(settingsSignature && savedSettingsSignature && settingsSignature !== savedSettingsSignature);
 
+  const reportActionError = (error: unknown, fallback: string) => {
+    if (error instanceof SessionExpiredError) setSessionExpired(true);
+    toast.error(error instanceof Error ? error.message : fallback);
+  };
+
+  const handleReject = async (id: number) => {
+    try {
+      await rejectBooking(id);
+      toast.success("Demande refusée. Elle reste disponible dans l'onglet Refusées.");
+    } catch (error) {
+      reportActionError(error, "Impossible de refuser cette demande.");
+    }
+  };
+
+  const handleRestore = async (id: number) => {
+    try {
+      await cancelBooking(id);
+      toast.success("La demande est de nouveau en attente.");
+    } catch (error) {
+      reportActionError(error, "Impossible de remettre cette demande en attente.");
+    }
+  };
+
+  const handleDelete = async (id: number) => {
+    try {
+      await deleteBooking(id);
+      toast.success("Demande supprimée.");
+    } catch (error) {
+      reportActionError(error, "Impossible de supprimer cette demande.");
+    }
+  };
+
   const handleSaveEdit = async (id: number, data: Partial<Omit<Booking, "id" | "dossierNum">>) => {
     try {
       await updateBooking(id, data);
@@ -57,8 +96,7 @@ export function AdminDashboardClient() {
       setEditTargetStatus(undefined);
       toast.success("Modifications enregistrées avec succès !");
     } catch (err) {
-      console.error(err);
-      toast.error(err instanceof Error ? err.message : "Erreur lors de l'enregistrement des modifications.");
+      reportActionError(err, "Erreur lors de l'enregistrement des modifications.");
     }
   };
 
@@ -103,33 +141,46 @@ export function AdminDashboardClient() {
     let isMounted = true;
     let refreshInterval: ReturnType<typeof setInterval> | undefined;
 
-    const verifySession = async () => {
-      const isAuthenticated = await checkAdminSession();
-      if (!isAuthenticated) {
-        router.push("/admin");
-      } else {
-        await loadAdminBookings();
-        if (!isMounted) return;
-        setIsAuth(true);
-        refreshInterval = setInterval(() => {
-          void loadAdminBookings();
-        }, 30000);
-      }
-    };
-    verifySession();
-
     const loadSettings = async () => {
       try {
-        const s = await getSettingsAction();
-        setSettings(s);
-        setSavedSettingsSignature(JSON.stringify(s));
+        const result = await getAdminSettingsAction();
+        if (!isMounted || !result.success) return;
+        setSettings(result.settings);
+        setSavedSettingsSignature(JSON.stringify(result.settings));
       } catch (err) {
         console.error("Failed to load settings:", err);
       } finally {
-        setSettingsLoading(false);
+        if (isMounted) setSettingsLoading(false);
       }
     };
-    loadSettings();
+
+    // A failed refresh keeps the screen and the text being typed: only a message is shown.
+    const refreshBookings = async () => {
+      try {
+        await loadAdminBookings();
+        if (isMounted) setSessionExpired(false);
+      } catch (error) {
+        if (isMounted && error instanceof SessionExpiredError) setSessionExpired(true);
+      }
+    };
+
+    const verifySession = async () => {
+      try {
+        if (!(await checkAdminSession())) {
+          router.push("/admin");
+          return;
+        }
+        await loadAdminBookings();
+        if (!isMounted) return;
+        setIsAuth(true);
+        refreshInterval = setInterval(() => void refreshBookings(), 30000);
+        await loadSettings();
+      } catch (error) {
+        console.error("Failed to open the dashboard:", error);
+        if (isMounted) setLoadError(error instanceof Error ? error.message : "Impossible de charger les réservations.");
+      }
+    };
+    void verifySession();
 
     return () => {
       isMounted = false;
@@ -138,6 +189,12 @@ export function AdminDashboardClient() {
       }
     };
   }, [router, loadAdminBookings]);
+
+  // The main calendar follows what has just been decided in the Ramadan section.
+  useEffect(() => {
+    if (!ramadan.data) return;
+    refreshAvailability().catch((error) => console.error("Failed to refresh availability:", error));
+  }, [ramadan.data, refreshAvailability]);
 
   useEffect(() => {
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
@@ -200,19 +257,7 @@ export function AdminDashboardClient() {
     router.refresh();
   };
 
-  const getExtraLabel = (key: string) => {
-    if (settings && settings.extras && settings.extras[key]) {
-      return settings.extras[key].label;
-    }
-    const defaultLabels: Record<string, string> = {
-      decoration: "Décoration",
-      sonorisation: "Sonorisation",
-      climatisation: "Climatisation",
-      traiteur: "Traiteur",
-      autres: "Demande spécifique"
-    };
-    return defaultLabels[key] || key;
-  };
+  const getExtraLabel = (key: string) => getExtraDisplayLabel(key, settings?.extras);
 
   const getExtraIcon = (key: string) => {
     switch (key) {
@@ -223,6 +268,18 @@ export function AdminDashboardClient() {
       default: return <ClipboardCheck size={12} />;
     }
   };
+
+  if (isAuth === null && loadError) {
+    return (
+      <div className="min-h-screen bg-[#F8F9FA] flex flex-col items-center justify-center gap-4 p-6 text-center text-slate-600">
+        <h2 className="text-xl font-serif text-slate-800 font-bold tracking-wide">Chargement impossible</h2>
+        <p role="alert" className="max-w-md text-sm">{loadError}</p>
+        <button onClick={() => window.location.reload()} className="rounded-xl bg-[#1A242B] px-6 py-3 text-xs font-bold text-white hover:bg-slate-800">
+          Réessayer
+        </button>
+      </div>
+    );
+  }
 
   // Loading Screen while verifying session
   if (isAuth === null) {
@@ -245,6 +302,11 @@ export function AdminDashboardClient() {
       b.slot === booking.slot
     );
   };
+
+  const isTakenByRamadan = (date: number, month: number, year: number, slot: Booking["slot"]) =>
+    availability.some((item) =>
+      item.takenByRamadan && item.date === date && item.month === month && item.year === year && item.slot === slot
+    );
 
   const getConfirmedBookingForSlot = (
     date: number,
@@ -302,6 +364,8 @@ export function AdminDashboardClient() {
       return a.slot === "matinee" ? -1 : 1;
     });
 
+  const rejectedBookings = bookings.filter((b) => b.status === "rejected" || b.status === "cancelled");
+
   const groupedPendingBookings: GroupedPendingBookings[] = [];
 
   pendingBookings.forEach((booking) => {
@@ -340,34 +404,51 @@ export function AdminDashboardClient() {
   const pendingCount = bookings.filter((b) => b.status === "pending").length;
   const confirmedCount = bookings.filter((b) => b.status === "confirmed").length;
 
+  const ramadanPendingCount = ramadan.data?.requests.filter((request) => request.status === "pending").length ?? 0;
+
+  const changeView = (view: AdminView) => {
+    if (view === activeView) return;
+    requestProtectedLeave(() => setActiveView(view));
+  };
+  const goPublic = () => requestProtectedLeave(() => router.push("/"));
+
   const today = new Date();
   const options: Intl.DateTimeFormatOptions = { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' };
   const formattedDate = today.toLocaleDateString('fr-FR', options);
   return (
-    <div className="flex h-screen overflow-hidden bg-[#F4F5F7] font-sans text-slate-800">
+    <div className="flex h-dvh overflow-hidden bg-[#F4F5F7] font-sans text-slate-800">
       <AdminSidebar
         activeView={activeView}
-        onViewChange={(view) => {
-          if (view === activeView) return;
-          requestProtectedLeave(() => setActiveView(view));
-        }}
-        onGoPublic={() => requestProtectedLeave(() => router.push("/"))}
+        ramadanPendingCount={ramadanPendingCount}
+        onViewChange={changeView}
+        onGoPublic={goPublic}
         onLogout={() => requestProtectedLeave(handleLogout)}
       />
 
       {/* MAIN CONTENT AREA */}
-      <div className="flex-1 flex flex-col h-screen overflow-hidden relative">
+      <div className="flex min-w-0 flex-1 flex-col h-dvh overflow-hidden relative">
         
         <AdminHeader
           activeView={activeView}
           formattedDate={formattedDate}
-          pendingCount={pendingCount}
+          pendingCount={pendingCount + ramadanPendingCount}
+          onOpenPending={() => {
+            changeView(pendingCount === 0 && ramadanPendingCount > 0 ? "ramadan" : "dashboard");
+            setActiveTab("pending");
+          }}
           onLogout={() => requestProtectedLeave(handleLogout)}
           hasUnsavedSettings={hasUnsavedSettings}
         />
 
+        {sessionExpired && (
+          <div role="alert" className="flex shrink-0 flex-wrap items-center justify-center gap-x-4 gap-y-2 border-b border-amber-200 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-900">
+            <span>Votre session a expiré. Reconnectez-vous dans un nouvel onglet : votre saisie en cours est conservée ici.</span>
+            <a href="/admin" target="_blank" className="rounded-lg bg-amber-900 px-4 py-2 text-xs font-bold text-white">Se reconnecter</a>
+          </div>
+        )}
+
         {/* SCROLLABLE CONTENT */}
-        <main className="flex-1 overflow-y-auto p-6 lg:p-10 space-y-8 custom-scrollbar relative z-0">
+        <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-10 space-y-8 custom-scrollbar relative z-0">
           
           {activeView === "dashboard" && (
             <DashboardReservations
@@ -377,18 +458,30 @@ export function AdminDashboardClient() {
               confirmedCount={confirmedCount}
               groupedPendingBookings={groupedPendingBookings}
               confirmedBookings={confirmedBookings}
+              rejectedBookings={rejectedBookings}
               hasConfirmedBooking={hasConfirmedBooking}
+              isTakenByRamadan={isTakenByRamadan}
               getConfirmedBookingForSlot={getConfirmedBookingForSlot}
               getWaitingListForBooking={getWaitingListForBooking}
               getExtraLabel={getExtraLabel}
               getExtraIcon={getExtraIcon}
               onOpenEdit={openEditModal}
-              onReject={rejectBooking}
-              onCancel={cancelBooking}
+              onReject={handleReject}
+              onRestore={handleRestore}
+              onDelete={handleDelete}
               onDownloadPdf={downloadPdfInvoice}
               onOpenContract={setContractBooking}
               generatingPdfId={generatingPdfId}
             />
+          )}
+
+          {activeView === "ramadan" && (
+            <div className={ramadanStyles.root}>
+              <RamadanAdminPanel
+                admin={ramadan}
+                actions={<a className={ramadanStyles.tab} href="/ramadan-2027" target="_blank">Voir le formulaire public</a>}
+              />
+            </div>
           )}
 
       {activeView === "settings" && (
@@ -408,6 +501,13 @@ export function AdminDashboardClient() {
 
           <div className="h-8"></div> {/* Bottom padding */}
         </main>
+
+        <AdminMobileNav
+          activeView={activeView}
+          ramadanPendingCount={ramadanPendingCount}
+          onViewChange={changeView}
+          onGoPublic={goPublic}
+        />
       </div>
 
       {editingBooking && (
@@ -422,6 +522,7 @@ export function AdminDashboardClient() {
           onSave={handleSaveEdit}
           getExtraLabel={getExtraLabel}
           availableExtras={settings?.extras}
+          packTitles={settings?.packs.map((pack) => pack.title)}
         />
       )}
 

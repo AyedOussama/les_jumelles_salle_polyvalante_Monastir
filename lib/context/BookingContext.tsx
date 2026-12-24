@@ -5,9 +5,9 @@ import {
   getPublicAvailabilityAction,
   getBookingsAction, 
   createBookingAction, 
-  approveBookingAction, 
   rejectBookingAction, 
   cancelBookingAction,
+  deleteBookingAction,
   updateBookingAction,
   type BookingData,
   type BookingExtras,
@@ -43,11 +43,21 @@ interface BookingContextType {
   isAdminInitialized: boolean;
   refreshAvailability: () => Promise<void>;
   loadAdminBookings: () => Promise<void>;
-  addBooking: (bookingData: Omit<Booking, "id" | "status" | "dossierNum">) => Promise<string>;
-  approveBooking: (id: number) => Promise<void>;
+  addBooking: (bookingData: BookingData) => Promise<string>;
   rejectBooking: (id: number) => Promise<void>;
   cancelBooking: (id: number) => Promise<void>;
+  deleteBooking: (id: number) => Promise<void>;
   updateBooking: (id: number, data: BookingUpdateData) => Promise<void>;
+}
+
+/** The administrator has to sign in again; nothing is wrong with the request itself. */
+export class SessionExpiredError extends Error {}
+
+function assertActionSucceeded<T extends { success: true }>(
+  result: T | { success: false; error: string; sessionExpired: boolean },
+): asserts result is T {
+  if (result.success) return;
+  throw result.sessionExpired ? new SessionExpiredError(result.error) : new Error(result.error);
 }
 
 const BookingContext = createContext<BookingContextType | undefined>(undefined);
@@ -111,8 +121,9 @@ export function BookingProvider({ children }: { children: React.ReactNode }) {
 
   const loadAdminBookings = useCallback(async () => {
     try {
-      const dbBookings = await getBookingsAction();
-      setBookings(dbBookings);
+      const result = await getBookingsAction();
+      assertActionSucceeded(result);
+      setBookings(result.bookings);
       setIsAdminInitialized(true);
     } catch (error) {
       if (reloadForFreshDeployment(error)) {
@@ -156,111 +167,35 @@ export function BookingProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const addBooking = async (bookingData: Omit<Booking, "id" | "status" | "dossierNum">) => {
+  const addBooking = async (bookingData: BookingData) => {
     try {
-      const dataToSubmit: BookingData = {
-        date: bookingData.date,
-        month: bookingData.month ?? new Date().getMonth(),
-        year: bookingData.year ?? new Date().getFullYear(),
-        slot: bookingData.slot,
-        name: bookingData.name,
-        phone: bookingData.phone,
-        eventType: bookingData.eventType,
-        specialNeeds: bookingData.specialNeeds || "",
-        extras: bookingData.extras,
-        totalPrice: bookingData.totalPrice,
-      };
-
-      const result = await createBookingAction(dataToSubmit);
-      
-      if (result.success) {
-        await refreshAvailability();
-        if (isAdminInitialized) {
-          await loadAdminBookings();
-        }
-        return result.dossierNum;
-      } else {
-        throw new Error(result.error || "Impossible d'enregistrer la réservation.");
-      }
+      const result = await createBookingAction(bookingData);
+      assertActionSucceeded(result);
+      return result.dossierNum;
     } catch (error) {
-      // Refresh the availability in case the error was due to slot concurrency
-      try {
-        await refreshAvailability();
-      } catch (refreshErr) {
-        console.error("Failed to refresh availability after booking error:", refreshErr);
-      }
-      
       if (reloadForFreshDeployment(error)) {
         await waitForReload();
       }
       console.error("Error adding booking:", error);
       throw error;
+    } finally {
+      // Also after a refusal: the slot may have been taken in the meantime.
+      await refreshAvailability().catch((error) => {
+        console.error("Failed to refresh availability after a booking:", error);
+      });
     }
   };
 
-  const approveBooking = async (id: number) => {
+  // The booking is already saved when the calendar is refreshed: a failure there is not an error of the action.
+  const applyAdminChange = async (
+    id: number,
+    change: () => Promise<{ success: true; booking: Booking | null } | { success: false; error: string; sessionExpired: boolean }>,
+  ) => {
     try {
-      const result = await approveBookingAction(id);
-      if (result.success) {
-        setBookings((prev) =>
-          prev.map((b) => (b.id === id ? { ...b, status: "confirmed" } : b))
-        );
-        await refreshAvailability();
-      }
-    } catch (error) {
-      if (reloadForFreshDeployment(error)) {
-        await waitForReload();
-      }
-      console.error("Error approving booking:", error);
-      throw error;
-    }
-  };
-
-  const rejectBooking = async (id: number) => {
-    try {
-      const result = await rejectBookingAction(id);
-      if (result.success) {
-        setBookings((prev) =>
-          prev.map((b) => (b.id === id ? { ...b, status: "rejected" } : b))
-        );
-        await refreshAvailability();
-      }
-    } catch (error) {
-      if (reloadForFreshDeployment(error)) {
-        await waitForReload();
-      }
-      console.error("Error rejecting booking:", error);
-      throw error;
-    }
-  };
-
-  const cancelBooking = async (id: number) => {
-    try {
-      const result = await cancelBookingAction(id);
-      if (result.success) {
-        setBookings((prev) =>
-          prev.map((b) => (b.id === id ? { ...b, status: "pending" } : b))
-        );
-        await refreshAvailability();
-      }
-    } catch (error) {
-      if (reloadForFreshDeployment(error)) {
-        await waitForReload();
-      }
-      console.error("Error cancelling booking:", error);
-      throw error;
-    }
-  };
-
-  const updateBooking = async (id: number, data: BookingUpdateData) => {
-    try {
-      const result = await updateBookingAction(id, data);
-      if (result.success && result.booking) {
-        setBookings((prev) =>
-          prev.map((b) => (b.id === id ? { ...b, ...(result.booking as Booking) } : b))
-        );
-        await refreshAvailability();
-      }
+      const result = await change();
+      assertActionSucceeded(result);
+      const { booking } = result;
+      setBookings((prev) => (booking ? prev.map((b) => (b.id === id ? booking : b)) : prev.filter((b) => b.id !== id)));
     } catch (error) {
       if (reloadForFreshDeployment(error)) {
         await waitForReload();
@@ -268,7 +203,17 @@ export function BookingProvider({ children }: { children: React.ReactNode }) {
       console.error("Error updating booking:", error);
       throw error;
     }
+
+    await refreshAvailability().catch((error) => {
+      console.error("Failed to refresh availability after an update:", error);
+    });
   };
+
+  const rejectBooking = (id: number) => applyAdminChange(id, () => rejectBookingAction(id));
+  const cancelBooking = (id: number) => applyAdminChange(id, () => cancelBookingAction(id));
+  const deleteBooking = (id: number) => applyAdminChange(id, () => deleteBookingAction(id));
+  const updateBooking = (id: number, data: BookingUpdateData) =>
+    applyAdminChange(id, () => updateBookingAction(id, data));
 
   return (
     <BookingContext.Provider
@@ -280,9 +225,9 @@ export function BookingProvider({ children }: { children: React.ReactNode }) {
         refreshAvailability,
         loadAdminBookings,
         addBooking,
-        approveBooking,
         rejectBooking,
         cancelBooking,
+        deleteBooking,
         updateBooking,
       }}
     >

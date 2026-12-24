@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ExternalLink, RefreshCcw, X } from "lucide-react";
 import { SITE_CONFIG } from "@/lib/constants";
+import RamadanButton from "./RamadanButton";
 
 const TOUR_LABEL = "Découvrir Les Jumelles en visite virtuelle 360 degrés";
 
@@ -73,6 +74,7 @@ export default function VirtualTourFloatingButton() {
     <div className="virtual-tour-root">
       <div className="virtual-tour-trigger fixed left-1/2 z-[80] w-[min(292px,calc(100vw-24px))] -translate-x-1/2 md:left-auto md:right-7 md:w-[338px] md:translate-x-0">
         <div className="virtual-tour-enter">
+          <RamadanButton />
           <div className="virtual-tour-pulse">
             <a
               href={SITE_CONFIG.virtualTourUrl}

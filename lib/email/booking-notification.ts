@@ -1,21 +1,14 @@
 import { Resend } from "resend";
 import type { SystemSettings } from "@/app/actions/settings";
+import { getExtraDisplayLabel } from "@/lib/bookingOptions";
 
-const NOTIFICATION_TO = process.env.BOOKING_NOTIFICATION_TO || "lesjumelles625@gmail.com";
+export const NOTIFICATION_TO = process.env.BOOKING_NOTIFICATION_TO || "lesjumelles625@gmail.com";
 const DEFAULT_FROM = "Les Jumelles Monastir <onboarding@resend.dev>";
 
 const MONTH_NAMES_FR = [
   "Janvier", "Février", "Mars", "Avril", "Mai", "Juin",
   "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre",
 ];
-
-const DEFAULT_EXTRA_LABELS: Record<string, string> = {
-  decoration: "Décoration",
-  sonorisation: "Sonorisation",
-  climatisation: "Climatisation",
-  traiteur: "Traiteur",
-  autres: "Demande spécifique",
-};
 
 interface BookingNotificationPayload {
   dossierNum: string;
@@ -31,7 +24,7 @@ interface BookingNotificationPayload {
   totalPrice?: number;
 }
 
-function escapeHtml(value: string) {
+export function escapeHtml(value: string) {
   return value
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
@@ -44,7 +37,7 @@ function formatMoney(value?: number) {
   return `${(value || 0).toLocaleString("fr-FR")} TND`;
 }
 
-function getPublicSiteUrl() {
+export function getPublicSiteUrl() {
   const rawUrl =
     process.env.NEXT_PUBLIC_SITE_URL ||
     process.env.SITE_URL ||
@@ -56,7 +49,7 @@ function getPublicSiteUrl() {
   return rawUrl.startsWith("http") ? rawUrl : `https://${rawUrl}`;
 }
 
-function getResendConfig() {
+export function getResendConfig() {
   const apiKey = process.env.RESEND_API_KEY;
 
   if (!apiKey) {
@@ -70,13 +63,9 @@ function getResendConfig() {
 }
 
 function getSelectedExtras(booking: BookingNotificationPayload, settings: SystemSettings | null) {
-  const configuredLabels = settings?.extras
-    ? Object.fromEntries(Object.entries(settings.extras).map(([key, extra]) => [key, extra.label]))
-    : DEFAULT_EXTRA_LABELS;
-
   return Object.entries(booking.extras || {})
     .filter(([, selected]) => selected)
-    .map(([key]) => configuredLabels[key] || key);
+    .map(([key]) => getExtraDisplayLabel(key, settings?.extras));
 }
 
 function buildTextEmail(

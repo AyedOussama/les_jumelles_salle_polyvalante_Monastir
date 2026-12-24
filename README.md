@@ -11,6 +11,24 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 
 Vérifications sans connexion à la base : `npm run test:contracts` (validation, sauvegarde simulée, confidentialité et véritable PDF A4). L'illustration peut être régénérée avec `node scripts/generate-contract-artwork.mjs` après modification de `public/contract/frame.svg`.
 
+## Réservations Ramadan 2027
+
+- **Formulaire public** : `/ramadan-2027` (français + arabe), ouvert depuis le bouton placé au-dessus de la visite virtuelle. Le bouton disparaît de lui-même après le Ramadan.
+- **Administration** : `/admin-ramadan-2027` (identifiant et mot de passe), ou la section **Ramadan 2027** du tableau de bord `/admin`. La session du tableau de bord donne accès aux deux ; la session Ramadan n'ouvre pas le tableau de bord.
+- **Deux calendriers cohérents** : une réservation confirmée d'un côté bloque l'autre. Matinée = Matin + Après-midi, Soirée = Soirée. La période « Fin d'après-midi » n'a pas d'équivalent dans le calendrier principal : elle ne le bloque pas, mais elle est prise quand la journée y est complète. Les jours de février et mars hors Ramadan affichent aussi les réservations du calendrier principal, sans pouvoir être choisis. Les demandes en attente ne bloquent rien.
+- **Aucune double réservation** : les confirmations des deux calendriers passent par le même verrou PostgreSQL, et une clé unique protège chaque période Ramadan dans la base.
+- **Aucune suppression** : les tables `ramadan_requests` et `ramadan_reservations` sont créées automatiquement à la première utilisation, sans toucher aux tables existantes. Une période libérée reste dans l'historique. Le bouton **Supprimer** des demandes refusées (Ramadan et réservations principales) les retire de l'administration ; leur ligne reste en base avec le statut `deleted`.
+- **Dates** : du 8 février au 9 mars 2027, à ajuster dans `lib/ramadan.ts` (`RAMADAN_FIRST_DAY`, `RAMADAN_LAST_DAY`) selon l'annonce officielle.
+
+Variables d'environnement facultatives :
+
+| Variable | Rôle | Sans cette variable |
+| --- | --- | --- |
+| `RAMADAN_ADMIN_USERNAME` | Identifiant de `/admin-ramadan-2027` | `admin` |
+| `RAMADAN_ADMIN_PASSWORD` | Mot de passe, 12 caractères au minimum | `ADMIN_PASSWORD` |
+
+Tests sans connexion à la base : `npm test`.
+
 ## Getting Started
 
 First, run the development server:

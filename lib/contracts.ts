@@ -61,6 +61,34 @@ const EVENT_NAMES_AR: Record<string, string> = {
   "Autre événement": "مناسبة أخرى",
 };
 
+// Package titles are written by the manager ("Pack Mariage", "Fiançailles & Outia"…):
+// they are translated from the words they contain.
+const EVENT_KEYWORDS_AR: [RegExp, string][] = [
+  [/mariage|noce/, "حفل زفاف"],
+  [/fiancaille/, "حفل خطوبة"],
+  [/outia|outiya/, "حفل وطية"],
+  [/henna/, "حفل حنة"],
+  [/t'?hour|circoncision/, "حفل ختان"],
+  [/anniversaire/, "حفل عيد ميلاد"],
+  [/seminaire/, "ندوة"],
+  [/conference|congres/, "مؤتمر"],
+  [/reunion/, "اجتماع"],
+  [/spectacle|gala/, "عرض / حفل فني"],
+  [/ecole|garderie/, "حفل مدرسي"],
+  [/reception|cocktail/, "حفل استقبال"],
+  [/associati/, "تظاهرة جمعياتية"],
+];
+
+export function getArabicEventName(eventType: string) {
+  if (EVENT_NAMES_AR[eventType]) return EVENT_NAMES_AR[eventType];
+
+  const label = eventType.replace(/^autre\s*:\s*/i, "").trim();
+  const normalized = label.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/’/g, "'");
+  const names = EVENT_KEYWORDS_AR.filter(([keyword]) => keyword.test(normalized)).map(([, name]) => name);
+
+  return names.join(" / ") || label || eventType;
+}
+
 export const CONTRACT_TEXT_LIMITS = {
   ownerName: 80,
   ownerAddress: 120,
@@ -109,7 +137,7 @@ export function createContractDraft(booking: {
     renterCin: "",
     renterAddress: "",
     renterPhone: booking.phone,
-    eventType: EVENT_NAMES_AR[booking.eventType] || booking.eventType,
+    eventType: getArabicEventName(booking.eventType),
     startDate: eventDate,
     endDate: end.toISOString().slice(0, 10),
     totalPrice: booking.totalPrice ?? 0,
