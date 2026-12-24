@@ -4,7 +4,7 @@ import type { Booking, Prisma } from "@/lib/generated/prisma/client";
 import { sendBookingNotificationEmail } from "@/lib/email/booking-notification";
 import { calculateBookingPrice } from "@/lib/pricing";
 import { prisma } from "@/lib/prisma";
-import { fromDayKey, getMainSlotForPeriod, parseRamadanSlots, type MainSlot, type RamadanSlot } from "@/lib/ramadan";
+import { RAMADAN_WAITING_STATUSES, fromDayKey, getMainSlotForPeriod, parseRamadanSlots, type MainSlot, type RamadanSlot } from "@/lib/ramadan";
 import { createDossierNumber } from "@/lib/server/dossier";
 import { UserFacingError, toActionFailure } from "@/lib/server/errors";
 import { assertMainSlotFree, ensureRamadanTables, findActiveReservations, withCalendarLock } from "@/lib/server/ramadan";
@@ -268,7 +268,7 @@ export async function getPublicAvailabilityAction(): Promise<PublicBookingAvaila
       }),
       findActiveReservations(),
       prisma.ramadanRequest.findMany({
-        where: { status: "pending" },
+        where: { status: { in: RAMADAN_WAITING_STATUSES } },
         select: { requestedSlots: true },
       }),
     ]);

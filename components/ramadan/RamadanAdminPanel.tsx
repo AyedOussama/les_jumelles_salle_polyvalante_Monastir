@@ -1,31 +1,43 @@
 "use client";
 
 import { useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
-  acceptRamadanRequestAction,
   blockRamadanPeriodsAction,
   deleteRamadanRequestAction,
+  saveRamadanRequestAction,
   unblockRamadanPeriodAction,
   updateRamadanRequestStatusAction,
 } from "@/app/actions/ramadan";
+import { ContractModal } from "@/components/admin/ContractModal";
+import { ramadanContractSource } from "@/components/admin/contractSources";
+import { useToast } from "@/lib/context/ToastContext";
+import { downloadPdf } from "@/lib/downloadPdf";
 import {
   RAMADAN_DAYS,
   RAMADAN_PERIODS,
   RAMADAN_PERIOD_LABELS,
+  RAMADAN_WAITING_STATUSES,
+  compareRamadanSlots,
   formatRamadanDay,
+  formatRamadanMoney,
   formatRamadanSlot,
+  getRamadanQueue,
+  isRamadanAdvancePaid,
   parseRamadanSlots,
   slotKey,
   type MainCalendarOccupation,
   type RamadanAdminData,
   type RamadanPeriod,
   type RamadanRequest,
+  type RamadanRequestEdit,
   type RamadanRequestStatus,
   type RamadanReservation,
   type RamadanSlot,
   type RamadanSlotStatus,
 } from "@/lib/ramadan";
 import { RamadanCalendar } from "./RamadanCalendar";
+import { RamadanRequestForm } from "./RamadanRequestForm";
 import type { RamadanAdminState } from "./useRamadanAdmin";
 import styles from "./ramadan.module.css";
 
@@ -33,16 +45,19 @@ type Filter = RamadanRequestStatus | "all";
 
 const STATUS_LABELS: Record<RamadanRequestStatus, string> = {
   pending: "En attente",
+  confirmed: "Confirmée",
   accepted: "Acceptée",
   rejected: "Refusée",
 };
 const STATUS_CLASSES: Record<RamadanRequestStatus, string> = {
   pending: styles.pending,
-  accepted: styles.available,
+  confirmed: styles.available,
+  accepted: styles.accepted,
   rejected: styles.booked,
 };
 const FILTERS: { value: Filter; label: string }[] = [
   { value: "pending", label: "En attente" },
+  { value: "confirmed", label: "Confirmées" },
   { value: "accepted", label: "Acceptées" },
   { value: "rejected", label: "Refusées" },
   { value: "all", label: "Toutes" },
@@ -53,7 +68,8 @@ interface PeriodState {
   status: RamadanSlotStatus;
   reservation?: RamadanReservation;
   mainBookings: MainCalendarOccupation[];
-  requests: RamadanRequest[];
+  /** Requests not accepted yet, in their order of arrival: the waiting list once the period is taken. */
+  queue: RamadanRequest[];
 }
 
 function buildPeriodStates(data: RamadanAdminData) {
@@ -62,14 +78,14 @@ function buildPeriodStates(data: RamadanAdminData) {
     const key = slotKey(slot);
     let state = states.get(key);
     if (!state) {
-      state = { status: "pending", mainBookings: [], requests: [] };
+      state = { status: "pending", mainBookings: [], queue: [] };
       states.set(key, state);
     }
     return state;
   };
 
-  data.requests.filter((request) => request.status === "pending").forEach((request) => {
-    request.requestedSlots.forEach((slot) => getState(slot).requests.push(request));
+  data.requests.filter((request) => RAMADAN_WAITING_STATUSES.includes(request.status)).sort((a, b) => a.id - b.id).forEach((request) => {
+    request.requestedSlots.forEach((slot) => getState(slot).queue.push(request));
   });
   data.mainBookings.forEach((booking) => {
     const state = getState(booking);
@@ -83,6 +99,26 @@ function buildPeriodStates(data: RamadanAdminData) {
   });
 
   return states;
+}
+
+/** Who holds a period or, while it is free, who asks for it. */
+function describePeriod(state: PeriodState | undefined, requests: RamadanRequest[]) {
+  if (!state) return "Disponible";
+  const { reservation, mainBookings } = state;
+  if (reservation?.requestId) {
+    const owner = requests.find((request) => request.id === reservation.requestId);
+    return owner ? `Réservé — ${owner.dossierNum}, ${owner.organization}` : "Réservé";
+  }
+  if (reservation) return `Bloqué${reservation.label ? ` — ${reservation.label}` : ""}`;
+  const confirmed = mainBookings.find((booking) => booking.confirmed);
+  if (confirmed) return `Réservé dans le calendrier principal — ${confirmed.dossierNum}`;
+  return `En attente — ${[...state.queue, ...mainBookings].map((item) => item.dossierNum).join(", ")}`;
+}
+
+/** Pending requests are handled date by date, the oldest first. */
+function compareByDate(a: RamadanRequest, b: RamadanRequest) {
+  const [first, second] = [a.requestedSlots[0], b.requestedSlots[0]];
+  return (first && second ? compareRamadanSlots(first, second) : 0) || a.id - b.id;
 }
 
 function formatReceivedAt(value: string) {
@@ -106,7 +142,7 @@ export function RamadanAdminPanel({ admin, actions }: { admin: RamadanAdminState
 
   const countByFilter = (value: Filter) =>
     value === "all" ? data.requests.length : data.requests.filter((request) => request.status === value).length;
-  const visibleRequests = data.requests.filter((request) => filter === "all" || request.status === filter);
+  const requests = filter === "pending" ? [...data.requests].sort(compareByDate) : data.requests;
 
   return (
     <div className={styles.panels}>
@@ -139,14 +175,18 @@ export function RamadanAdminPanel({ admin, actions }: { admin: RamadanAdminState
           ))}
         </div>
 
-        {visibleRequests.length === 0 && <p className={styles.hint}>Aucune demande pour le moment.</p>}
-        {visibleRequests.map((request) => (
+        {countByFilter(filter) === 0 && <p className={styles.hint}>Aucune demande pour le moment.</p>}
+        {requests.map((request) => (
           <RequestCard
             key={request.id}
             request={request}
+            listed={filter === "all" || request.status === filter}
             reservedSlots={data.reservations.filter((reservation) => reservation.requestId === request.id)}
             states={states}
+            data={data}
             admin={admin}
+            // Its next step is there: show it in its new list.
+            onMoved={(status) => setFilter((current) => (current === "all" ? current : status))}
           />
         ))}
       </section>
@@ -158,38 +198,69 @@ export function RamadanAdminPanel({ admin, actions }: { admin: RamadanAdminState
 
 function RequestCard({
   request,
+  listed,
   reservedSlots,
   states,
+  data,
   admin,
+  onMoved,
 }: {
   request: RamadanRequest;
+  /** Part of the list on screen. A sheet being filled in stays visible in every list. */
+  listed: boolean;
   reservedSlots: RamadanReservation[];
   states: Map<string, PeriodState>;
+  data: RamadanAdminData;
   admin: RamadanAdminState;
+  onMoved: (status: RamadanRequestStatus) => void;
 }) {
-  const [pickedSlots, setPickedSlots] = useState<RamadanSlot[] | null>(null);
+  const toast = useToast();
+  const [editing, setEditing] = useState(false);
+  const [contractOpen, setContractOpen] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState("");
+  const isPending = request.status === "pending";
   const isAccepted = request.status === "accepted";
+  const isPaid = isRamadanAdvancePaid(request.status);
   const isTakenElsewhere = (slot: RamadanSlot) => {
     const state = states.get(slotKey(slot));
     return state?.status === "booked" && state.reservation?.requestId !== request.id;
   };
 
-  const openPicker = () => {
-    setError("");
-    setPickedSlots(
-      isAccepted
-        ? parseRamadanSlots(reservedSlots)
-        : request.requestedSlots.filter((slot) => !isTakenElsewhere(slot)),
-    );
+  const isWaiting = RAMADAN_WAITING_STATUSES.includes(request.status);
+
+  // Only an accepted request holds its dates.
+  const slots = isAccepted ? parseRamadanSlots(reservedSlots) : request.requestedSlots;
+  const takenSlots = isAccepted ? [] : slots.filter(isTakenElsewhere);
+  const allTaken = takenSlots.length > 0 && takenSlots.length === slots.length;
+  const waitingList = isAccepted ? getRamadanQueue(data.requests, slots) : [];
+  const freeSlots = isWaiting ? slots.filter((slot) => !isTakenElsewhere(slot)) : [];
+  const paidRivals = getRamadanQueue(data.requests, freeSlots).filter((item) => item.status === "confirmed" && item.id !== request.id);
+  const mainRequests = freeSlots.flatMap((slot) =>
+    (states.get(slotKey(slot))?.mainBookings ?? []).map((booking) => `${booking.dossierNum} (${formatRamadanSlot(slot)})`));
+
+  const openSheet = () => { setError(""); setEditing(true); };
+
+  const accept = async () => {
+    const actionError = await admin.run(() => updateRamadanRequestStatusAction(request.id, "accepted"));
+    setError(actionError);
+    if (actionError) return;
+    toast.success(`Réservation ${request.dossierNum} acceptée. Ses dates sont prises dans les deux calendriers.`);
+    onMoved("accepted");
   };
 
-  const changeStatus = async (status: "pending" | "rejected") => {
-    const consequence = reservedSlots.length > 0 ? " Ses dates réservées redeviendront disponibles." : "";
-    const question = status === "rejected" ? "Refuser cette demande ?" : "Remettre cette demande en attente ?";
-    if (!window.confirm(`${request.dossierNum} — ${request.organization}\n${question}${consequence}`)) return;
-    setPickedSlots(null);
+  const changeStatus = async (status: "pending" | "confirmed" | "rejected") => {
+    const question = {
+      pending: "Remettre cette demande en attente ?",
+      confirmed: "Remettre cette réservation dans les confirmées ?",
+      rejected: "Refuser cette demande ?",
+    }[status];
+    const consequences = [
+      reservedSlots.length > 0 && "Ses dates ne seront plus réservées.",
+      request.advancePayment > 0 && "Le prix et l'avance saisis sont conservés.",
+    ].filter(Boolean).join(" ");
+    if (!window.confirm(`${request.dossierNum} — ${request.organization}\n${question} ${consequences}`.trim())) return;
     setError(await admin.run(() => updateRamadanRequestStatusAction(request.id, status)));
   };
 
@@ -199,11 +270,28 @@ function RequestCard({
     setConfirmingDelete(false);
   };
 
-  const confirmSlots = async () => {
-    if (!pickedSlots) return;
-    const actionError = await admin.run(() => acceptRamadanRequestAction(request.id, pickedSlots));
-    setError(actionError);
-    if (!actionError) setPickedSlots(null);
+  const save = async (sheet: RamadanRequestEdit, status: "pending" | "confirmed", openedAt: string) => {
+    const actionError = await admin.run(() => saveRamadanRequestAction(request.id, sheet, status, openedAt));
+    if (actionError) return actionError;
+    setEditing(false);
+    toast.success(
+      status === "pending" || isPaid
+        ? `Fiche ${request.dossierNum} enregistrée.`
+        : `Réservation ${request.dossierNum} confirmée. Acceptez-la pour réserver ses dates.`,
+    );
+    if (status === "confirmed" && !isPaid) onMoved("confirmed");
+    return "";
+  };
+
+  const downloadQuote = async () => {
+    setDownloading(true);
+    setError("");
+    try {
+      await downloadPdf(`/api/admin/ramadan/${request.id}/devis`, `Devis_Ramadan_2027_${request.dossierNum}_${request.organization.replace(/\s+/g, "_")}.pdf`);
+    } catch (downloadError) {
+      setError(downloadError instanceof Error ? downloadError.message : "Impossible de générer le devis PDF.");
+    }
+    setDownloading(false);
   };
 
   const details: [string, ReactNode][] = [
@@ -217,10 +305,11 @@ function RequestCard({
     ["Horaire souhaité", request.preferredTime],
     ["Spectateurs", request.audience],
     ["Durée et besoins techniques", request.technicalNeeds],
+    ["Notes privées", request.privateNotes],
   ];
 
   return (
-    <article className={styles.request}>
+    <article className={styles.request} hidden={!listed && !editing}>
       <div className={styles.requestHead}>
         <div>
           <strong>{request.organization} — {request.person}</strong>
@@ -236,25 +325,67 @@ function RequestCard({
       </dl>
 
       <ul className={styles.slots} aria-label={isAccepted ? "Créneaux réservés" : "Créneaux demandés"}>
-        {(isAccepted ? parseRamadanSlots(reservedSlots) : request.requestedSlots).map((slot) => {
+        {slots.map((slot) => {
           const taken = isTakenElsewhere(slot);
+          const rank = (states.get(slotKey(slot))?.queue.indexOf(request) ?? -1) + 1;
           return (
-            <li key={slotKey(slot)} className={isAccepted ? styles.available : taken ? styles.booked : styles.pending}>
-              {formatRamadanSlot(slot)}{taken ? " (déjà réservé)" : ""}
+            <li key={slotKey(slot)} className={isAccepted || taken ? styles.booked : styles.pending}>
+              {formatRamadanSlot(slot)}{" "}
+              {rank > 0 ? <strong>{taken ? "Attente" : "Priorité"} n°{rank}</strong> : taken && "(déjà réservé)"}
             </li>
           );
         })}
       </ul>
 
-      {pickedSlots ? (
-        <SlotPicker
+      {isWaiting && takenSlots.length > 0 && (
+        <div className={`${styles.notice} ${styles.waiting}`}>
+          <p><strong>Liste d&apos;attente / قائمة الانتظار</strong></p>
+          {takenSlots.map((slot) => (
+            <p key={slotKey(slot)}>{formatRamadanSlot(slot)} : {describePeriod(states.get(slotKey(slot)), data.requests)}.</p>
+          ))}
+          <p>
+            {isPaid
+              ? "Cette réservation ne peut pas être acceptée tant que ce créneau est pris. Attendez qu'il se libère, ou changez la date avec « Modifier »."
+              : allTaken
+                ? "Cette demande reste conservée. Si cette réservation est annulée, le bouton « Confirmer » sera de nouveau disponible."
+                : "Les autres dates peuvent être confirmées. Pour garder aussi celle-ci, attendez qu'elle se libère."}
+          </p>
+        </div>
+      )}
+      {paidRivals.length > 0 && (
+        <div className={`${styles.notice} ${styles.waiting}`}>
+          <p><strong>Avance déjà reçue d&apos;un autre client pour ces dates</strong> — {paidRivals.map((item) => `${item.organization} · ${item.dossierNum}`).join(", ")}</p>
+        </div>
+      )}
+      {mainRequests.length > 0 && (
+        <p className={styles.hint}>Aussi demandé dans le calendrier principal : {mainRequests.join(", ")}.</p>
+      )}
+      {waitingList.length > 0 && (
+        <div className={`${styles.notice} ${styles.waiting}`}>
+          <p>
+            <strong>{waitingList.length} demande{waitingList.length > 1 ? "s" : ""} en liste d&apos;attente</strong>
+            {" "}— Prochaine : {waitingList[0].organization} · {waitingList[0].dossierNum}
+          </p>
+        </div>
+      )}
+
+      {(isPaid || request.totalPrice > 0) && (
+        <p className={styles.payment}>
+          <span>Prix <strong>{formatRamadanMoney(request.totalPrice)}</strong></span>
+          <span>Payé <strong>{formatRamadanMoney(request.advancePayment)}</strong></span>
+          <span>Reste <strong>{formatRamadanMoney(request.remainingAmount)}</strong></span>
+          {isPaid && request.advancePayment <= 0 && <em>Avance à compléter</em>}
+        </p>
+      )}
+
+      {editing ? (
+        <RamadanRequestForm
           request={request}
-          pickedSlots={pickedSlots}
-          onChange={setPickedSlots}
+          initialSlots={slots}
           isTakenElsewhere={isTakenElsewhere}
           busy={admin.busy}
-          onConfirm={confirmSlots}
-          onCancel={() => { setPickedSlots(null); setError(""); }}
+          onSave={save}
+          onCancel={() => setEditing(false)}
         />
       ) : confirmingDelete ? (
         <div className={`${styles.notice} ${styles.error}`} role="alertdialog" aria-label="Confirmer la suppression">
@@ -269,13 +400,30 @@ function RequestCard({
         </div>
       ) : (
         <div className={styles.actions}>
-          <button type="button" className={styles.accept} disabled={admin.busy} onClick={openPicker}>
-            {isAccepted ? "Modifier les dates" : "Accepter / réserver"}
-          </button>
+          {!isPaid && (
+            <button type="button" className={styles.accept} disabled={admin.busy || allTaken} onClick={openSheet}>Confirmer</button>
+          )}
+          {request.status === "confirmed" && (
+            <button type="button" className={styles.accept} disabled={admin.busy || takenSlots.length > 0} onClick={accept}>Accepter / réserver</button>
+          )}
+          {(isPaid || (isPending && allTaken)) && (
+            <button type="button" className={styles.tab} disabled={admin.busy} onClick={openSheet}>Modifier</button>
+          )}
+          {request.status !== "rejected" && request.totalPrice > 0 && (
+            <button type="button" className={styles.tab} disabled={downloading} onClick={downloadQuote}>
+              {downloading ? "Génération..." : "Devis PDF"}
+            </button>
+          )}
+          {isPaid && (
+            <button type="button" className={styles.tab} onClick={() => setContractOpen(true)}>Contrat</button>
+          )}
           {request.status !== "rejected" && (
             <button type="button" className={styles.reject} disabled={admin.busy} onClick={() => changeStatus("rejected")}>Refuser</button>
           )}
-          {request.status !== "pending" && (
+          {isAccepted && request.advancePayment > 0 && (
+            <button type="button" className={styles.secondary} disabled={admin.busy} onClick={() => changeStatus("confirmed")}>Remettre en confirmée</button>
+          )}
+          {!isPending && (
             <button type="button" className={styles.secondary} disabled={admin.busy} onClick={() => changeStatus("pending")}>Remettre en attente</button>
           )}
           {request.status === "rejected" && (
@@ -291,83 +439,13 @@ function RequestCard({
           <p>{request.adminNotes.replace(/\[(\d{4}-[^\]]+Z)\]/g, (_match, date: string) => `${formatReceivedAt(date)} :`)}</p>
         </details>
       )}
+
+      {/* Outside this section, whose styles must not reach the window. */}
+      {contractOpen && createPortal(
+        <ContractModal source={ramadanContractSource(request, slots, data.ownerPhone)} onClose={() => setContractOpen(false)} />,
+        document.body,
+      )}
     </article>
-  );
-}
-
-function SlotPicker({
-  request,
-  pickedSlots,
-  onChange,
-  isTakenElsewhere,
-  busy,
-  onConfirm,
-  onCancel,
-}: {
-  request: RamadanRequest;
-  pickedSlots: RamadanSlot[];
-  onChange: (slots: RamadanSlot[]) => void;
-  isTakenElsewhere: (slot: RamadanSlot) => boolean;
-  busy: boolean;
-  onConfirm: () => void;
-  onCancel: () => void;
-}) {
-  const [addedSlots, setAddedSlots] = useState<RamadanSlot[]>(pickedSlots);
-  const [newDay, setNewDay] = useState(request.requestedSlots[0]?.day ?? RAMADAN_DAYS[0]);
-  const [newPeriod, setNewPeriod] = useState<RamadanPeriod>("soiree");
-  const pickedKeys = new Set(pickedSlots.map(slotKey));
-  const newSlot = { day: newDay, period: newPeriod };
-  const newSlotTaken = isTakenElsewhere(newSlot);
-
-  const toggle = (slot: RamadanSlot) => onChange(
-    pickedKeys.has(slotKey(slot))
-      ? pickedSlots.filter((item) => slotKey(item) !== slotKey(slot))
-      : [...pickedSlots, slot],
-  );
-
-  return (
-    <div className={styles.picker}>
-      <h4>Créneaux à réserver pour {request.organization}</h4>
-      <div className={styles.periods} role="group" aria-label="Créneaux à réserver">
-        {parseRamadanSlots([...request.requestedSlots, ...addedSlots]).map((slot) => {
-          const taken = isTakenElsewhere(slot);
-          return (
-            <label key={slotKey(slot)} className={`${styles.period} ${taken ? styles.periodDisabled : ""}`}>
-              <input
-                type="checkbox"
-                checked={pickedKeys.has(slotKey(slot))}
-                disabled={taken && !pickedKeys.has(slotKey(slot))}
-                onChange={() => toggle(slot)}
-              />
-              <span>{formatRamadanSlot(slot)}</span>
-              {taken && <em>Réservé</em>}
-            </label>
-          );
-        })}
-      </div>
-      <div className={styles.pickerAdd}>
-        <select aria-label="Autre date" value={newDay} onChange={(event) => setNewDay(event.target.value)}>
-          {RAMADAN_DAYS.map((day) => <option key={day} value={day}>{formatRamadanDay(day)}</option>)}
-        </select>
-        <select aria-label="Autre période" value={newPeriod} onChange={(event) => setNewPeriod(event.target.value as RamadanPeriod)}>
-          {RAMADAN_PERIODS.map((period) => <option key={period} value={period}>{RAMADAN_PERIOD_LABELS[period].fr}</option>)}
-        </select>
-        <button
-          type="button"
-          className={styles.tab}
-          disabled={newSlotTaken || pickedKeys.has(slotKey(newSlot))}
-          onClick={() => { setAddedSlots([...addedSlots, newSlot]); onChange([...pickedSlots, newSlot]); }}
-        >
-          {newSlotTaken ? "Déjà réservé" : "Ajouter"}
-        </button>
-      </div>
-      <div className={styles.actions}>
-        <button type="button" className={styles.accept} disabled={busy || pickedSlots.length === 0} onClick={onConfirm}>
-          {busy ? "Enregistrement..." : `Confirmer la réservation (${pickedSlots.length})`}
-        </button>
-        <button type="button" className={styles.secondary} disabled={busy} onClick={onCancel}>Annuler</button>
-      </div>
-    </div>
   );
 }
 
@@ -386,19 +464,6 @@ function PeriodManager({
   const getState = (slot: RamadanSlot) => states.get(slotKey(slot));
   const getStatus = (slot: RamadanSlot) => getState(slot)?.status ?? "available";
   const freePeriods = periods.filter((period) => getStatus({ day, period }) !== "booked");
-
-  const describe = (state?: PeriodState) => {
-    if (!state) return "Disponible";
-    const { reservation, mainBookings } = state;
-    if (reservation?.requestId) {
-      const owner = requests.find((request) => request.id === reservation.requestId);
-      return owner ? `Réservé — ${owner.dossierNum}, ${owner.organization}` : "Réservé";
-    }
-    if (reservation) return `Bloqué${reservation.label ? ` — ${reservation.label}` : ""}`;
-    const confirmed = mainBookings.find((booking) => booking.confirmed);
-    if (confirmed) return `Réservé dans le calendrier principal — ${confirmed.dossierNum}`;
-    return `En attente — ${[...state.requests, ...mainBookings].map((item) => item.dossierNum).join(", ")}`;
-  };
 
   const block = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -441,7 +506,9 @@ function PeriodManager({
                 <li key={period} className={`${styles.periodRow} ${styles[status]}`}>
                   <span>
                     <strong>{RAMADAN_PERIOD_LABELS[period].fr} / {RAMADAN_PERIOD_LABELS[period].ar}</strong>
-                    {describe(state)}
+                    {/* An Arabic name must not move the number that follows it. */}
+                    <bdi>{describePeriod(state, requests)}</bdi>
+                    {state?.status === "booked" && state.queue.length > 0 && ` · ${state.queue.length} en liste d'attente`}
                   </span>
                   {manualBlock && (
                     <button type="button" className={styles.secondary} disabled={admin.busy} onClick={() => unblock(manualBlock)}>Libérer</button>

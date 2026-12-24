@@ -1,29 +1,38 @@
 "use server";
 
+import { getSettingsAction } from "@/app/actions/settings";
 import type { Prisma } from "@/lib/generated/prisma/client";
 import { sendRamadanNotificationEmail } from "@/lib/email/ramadan-notification";
 import { prisma } from "@/lib/prisma";
 import {
+  RAMADAN_WAITING_STATUSES,
+  formatRamadanMoney,
   formatRamadanSlot,
+  getRamadanRemainingAmount,
+  isRamadanAdvancePaid,
   isRamadanDay,
   isRamadanPeriod,
   parseRamadanSlots,
   slotKey,
   sortRamadanSlots,
+  validateRamadanEdit,
   validateRamadanRequest,
   type RamadanAdminData,
   type RamadanAvailability,
   type RamadanPeriod,
+  type RamadanRequestEdit,
   type RamadanRequestStatus,
   type RamadanSlot,
 } from "@/lib/ramadan";
-import { createDossierNumber } from "@/lib/server/dossier";
+import { getNextDossierNumber } from "@/lib/server/dossier";
 import { UserFacingError, toActionFailure } from "@/lib/server/errors";
 import {
+  DELETED_STATUS,
   assertRamadanSlotsFree,
   ensureRamadanTables,
   findActiveReservations,
   findMainOccupations,
+  findRequestSlots,
   withCalendarLock,
 } from "@/lib/server/ramadan";
 import { clearAttempts, getClientKey, isRateLimited, recordAttempt } from "@/lib/server/rate-limit";
@@ -39,8 +48,6 @@ const REQUEST_WINDOW_MS = 60 * 60 * 1000;
 const MAX_REQUESTS_PER_WINDOW = 10;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 8;
-/** Hidden from the administration, but the row stays in the database. */
-const DELETED_STATUS = "deleted";
 
 /* ------------------------------------------------------------------ Public */
 
@@ -52,7 +59,7 @@ export async function getRamadanAvailabilityAction(): Promise<
     await ensureRamadanTables();
     const [reservations, requests, mainBookings] = await Promise.all([
       findActiveReservations(),
-      prisma.ramadanRequest.findMany({ where: { status: "pending" }, select: { requestedSlots: true } }),
+      prisma.ramadanRequest.findMany({ where: { status: { in: RAMADAN_WAITING_STATUSES } }, select: { requestedSlots: true } }),
       findMainOccupations(["pending", "confirmed"]),
     ]);
     const statuses = new Map<string, RamadanAvailability>();
@@ -89,20 +96,23 @@ export async function createRamadanRequestAction(input: unknown) {
     const { slots, ...fields } = validation.data;
     recordAttempt(attemptKey, REQUEST_WINDOW_MS);
 
-    await ensureRamadanTables();
-    await assertRamadanSlotsFree(prisma, slots, null).catch((error) => {
-      throw error instanceof UserFacingError
-        ? new UserFacingError(
-          "Un des créneaux choisis vient d'être réservé. Le calendrier a été mis à jour. / تم حجز إحدى الفترات المختارة، تم تحديث الرزنامة.",
-        )
-        : error;
-    });
+    // The lock also keeps the numbers in order when two requests arrive together.
+    const dossierNum = await withCalendarLock(async (tx) => {
+      await assertRamadanSlotsFree(tx, slots, null).catch((error) => {
+        throw error instanceof UserFacingError
+          ? new UserFacingError(
+            "Un des créneaux choisis vient d'être réservé. Le calendrier a été mis à jour. / تم حجز إحدى الفترات المختارة، تم تحديث الرزنامة.",
+          )
+          : error;
+      });
 
-    const dossierNum = await createDossierNumber("RAM", async (candidate) =>
-      Boolean(await prisma.ramadanRequest.findUnique({ where: { dossierNum: candidate }, select: { id: true } })),
-    );
-    await prisma.ramadanRequest.create({
-      data: { ...fields, dossierNum, status: "pending", requestedSlots: slots as unknown as Prisma.InputJsonValue },
+      const nextNumber = await getNextDossierNumber("RAM", await tx.ramadanRequest.count(), async (candidate) =>
+        Boolean(await tx.ramadanRequest.findUnique({ where: { dossierNum: candidate }, select: { id: true } })),
+      );
+      await tx.ramadanRequest.create({
+        data: { ...fields, dossierNum: nextNumber, status: "pending", requestedSlots: slots as unknown as Prisma.InputJsonValue },
+      });
+      return nextNumber;
     });
 
     try {
@@ -173,10 +183,11 @@ export async function logoutRamadanAdminAction() {
 /* ----------------------------------------------------------- Administration */
 
 async function readAdminData(): Promise<RamadanAdminData> {
-  const [requests, reservations, mainBookings] = await Promise.all([
+  const [requests, reservations, mainBookings, settings] = await Promise.all([
     prisma.ramadanRequest.findMany({ where: { status: { not: DELETED_STATUS } }, orderBy: { createdAt: "desc" } }),
     findActiveReservations(),
     findMainOccupations(["pending", "confirmed"]),
+    getSettingsAction(),
   ]);
 
   return {
@@ -195,8 +206,13 @@ async function readAdminData(): Promise<RamadanAdminData> {
       audience: request.audience,
       technicalNeeds: request.technicalNeeds,
       requestedSlots: parseRamadanSlots(request.requestedSlots),
+      totalPrice: request.totalPrice,
+      advancePayment: request.advancePayment,
+      remainingAmount: request.remainingAmount,
+      privateNotes: request.privateNotes,
       adminNotes: request.adminNotes,
       createdAt: request.createdAt.toISOString(),
+      updatedAt: request.updatedAt.toISOString(),
     })),
     reservations: reservations.map((reservation) => ({
       id: reservation.id,
@@ -206,6 +222,7 @@ async function readAdminData(): Promise<RamadanAdminData> {
       label: reservation.label,
     })),
     mainBookings,
+    ownerPhone: settings.about.phone,
   };
 }
 
@@ -244,55 +261,119 @@ async function findRequest(tx: Prisma.TransactionClient, id: number) {
   return request;
 }
 
-/** Reserves exactly these periods for the request, whether it was already accepted or not. */
-export async function acceptRamadanRequestAction(id: number, slotsInput: RamadanSlot[]) {
-  return runAdminAction("acceptRamadanRequestAction", "Impossible d'accepter cette demande.", async () => {
-    const slots = parseRamadanSlots(slotsInput);
-    if (slots.length === 0) throw new UserFacingError("Choisissez au moins un créneau à réserver.");
+/** Dates of a request for its history. The previous ones are kept when they change. */
+function describeDates(request: { requestedSlots: unknown }, slots: RamadanSlot[]) {
+  const format = (list: RamadanSlot[]) => list.map(formatRamadanSlot).join(", ");
+  const previous = format(parseRamadanSlots(request.requestedSlots));
+  const current = format(slots);
+  return `Dates : ${current}${current === previous ? "" : ` (avant : ${previous})`}.`;
+}
+
+/** Reserves exactly these periods for the request, whether it already had some or not. */
+async function reserveSlots(tx: Prisma.TransactionClient, requestId: number, slots: RamadanSlot[]) {
+  await assertRamadanSlotsFree(tx, slots, requestId);
+
+  const keys = slots.map(slotKey);
+  const kept = await tx.ramadanReservation.findMany({
+    where: { requestId, activeKey: { in: keys } },
+    select: { activeKey: true },
+  });
+  const keptKeys = new Set(kept.map((reservation) => reservation.activeKey));
+  await releaseReservations(tx, { requestId, NOT: { activeKey: { in: keys } } });
+  await tx.ramadanReservation.createMany({
+    data: slots
+      .filter((slot) => !keptKeys.has(slotKey(slot)))
+      .map((slot) => ({ ...slot, activeKey: slotKey(slot), requestId })),
+  });
+}
+
+const DECISIONS: Partial<Record<string, string>> = { confirmed: "confirmée", accepted: "acceptée", rejected: "refusée" };
+
+/**
+ * Saves the manager's sheet. "confirmed" requires the advance. It reserves nothing: the
+ * dates stay pending until the request is accepted. An accepted request stays accepted, and
+ * its reserved dates follow the sheet. "openedAt" is the "updatedAt" of the request when the
+ * sheet was opened.
+ */
+export async function saveRamadanRequestAction(
+  id: number,
+  input: RamadanRequestEdit,
+  status: "pending" | "confirmed",
+  openedAt: string,
+) {
+  return runAdminAction("saveRamadanRequestAction", "Impossible d'enregistrer cette demande.", async () => {
+    if (status !== "pending" && status !== "confirmed") throw new UserFacingError("Statut invalide.");
+    const confirming = status === "confirmed";
+    const validation = validateRamadanEdit(input, confirming);
+    if (!validation.valid) throw new UserFacingError(validation.error);
+    const { slots, ...fields } = validation.data;
 
     await withCalendarLock(async (tx) => {
       const request = await findRequest(tx, id);
-      await assertRamadanSlotsFree(tx, slots, id);
+      // The sheet may have been open since before another change: never undo it silently.
+      if (!confirming && request.status !== "pending") {
+        throw new UserFacingError(`Cette demande est déjà ${DECISIONS[request.status]}. Fermez la fiche pour voir son état actuel.`);
+      }
+      if (request.updatedAt.toISOString() !== openedAt) {
+        throw new UserFacingError("Cette demande a été modifiée depuis l'ouverture de la fiche. Rien n'a été enregistré : fermez la fiche, puis rouvrez-la. / تم تعديل هذا الطلب بعد فتح البطاقة، يرجى إغلاقها ثم فتحها من جديد.");
+      }
+      const alreadyPaid = isRamadanAdvancePaid(request.status);
+      if (request.status === "accepted") await reserveSlots(tx, id, slots);
+      // No advance is taken for a date that is already gone.
+      else if (confirming && !alreadyPaid) await assertRamadanSlotsFree(tx, slots, id);
 
-      const keys = slots.map(slotKey);
-      const kept = await tx.ramadanReservation.findMany({
-        where: { requestId: id, activeKey: { in: keys } },
-        select: { activeKey: true },
-      });
-      const keptKeys = new Set(kept.map((reservation) => reservation.activeKey));
-      await releaseReservations(tx, { requestId: id, NOT: { activeKey: { in: keys } } });
-      await tx.ramadanReservation.createMany({
-        data: slots
-          .filter((slot) => !keptKeys.has(slotKey(slot)))
-          .map((slot) => ({ ...slot, activeKey: slotKey(slot), requestId: id })),
-      });
+      const event = confirming && !alreadyPaid ? "Réservation confirmée." : "Fiche modifiée.";
+      const payment = `Prix ${formatRamadanMoney(fields.totalPrice)}, avance ${formatRamadanMoney(fields.advancePayment)}.`;
       await tx.ramadanRequest.update({
         where: { id },
         data: {
-          status: "accepted",
-          adminNotes: appendTrace(request.adminNotes, `Créneaux réservés : ${slots.map(formatRamadanSlot).join(", ")}.`),
+          ...fields,
+          status: alreadyPaid ? request.status : status,
+          requestedSlots: slots as unknown as Prisma.InputJsonValue,
+          remainingAmount: getRamadanRemainingAmount(fields),
+          adminNotes: appendTrace(request.adminNotes, `${event} ${describeDates(request, slots)} ${payment}`),
         },
       });
     });
   });
 }
 
-/** Refuses a request or puts it back to pending. Its reserved periods become free again. */
-export async function updateRamadanRequestStatusAction(id: number, status: "pending" | "rejected") {
+const STATUS_EVENTS: Record<RamadanRequestStatus, string> = {
+  pending: "Demande remise en attente.",
+  confirmed: "Réservation remise dans les confirmées.",
+  accepted: "Réservation acceptée.",
+  rejected: "Demande refusée.",
+};
+
+/**
+ * Moves a request to another list. "accepted" reserves its dates in both calendars; any
+ * other status frees them, keeping its price, its advance and the dates it held. A first
+ * confirmation goes through saveRamadanRequestAction, which asks for the advance.
+ */
+export async function updateRamadanRequestStatusAction(id: number, status: RamadanRequestStatus) {
   return runAdminAction("updateRamadanRequestStatusAction", "Impossible de modifier cette demande.", async () => {
-    if (status !== "pending" && status !== "rejected") throw new UserFacingError("Statut invalide.");
+    if (!Object.hasOwn(STATUS_EVENTS, status)) throw new UserFacingError("Statut invalide.");
 
     await withCalendarLock(async (tx) => {
       const request = await findRequest(tx, id);
-      await releaseReservations(tx, { requestId: id });
+      if (status === "accepted" && request.status !== "confirmed") {
+        throw new UserFacingError("Seule une réservation confirmée peut être acceptée.");
+      }
+      if (status === "confirmed" && request.status !== "accepted") {
+        throw new UserFacingError("Seule une réservation acceptée peut revenir dans les confirmées.");
+      }
+      if (status === "confirmed" && request.advancePayment <= 0) {
+        throw new UserFacingError("Complétez d'abord l'avance de cette réservation avec « Modifier ».");
+      }
+      const slots = await findRequestSlots(tx, request);
+      if (status === "accepted") await reserveSlots(tx, id, slots);
+      else await releaseReservations(tx, { requestId: id });
       await tx.ramadanRequest.update({
         where: { id },
         data: {
           status,
-          adminNotes: appendTrace(
-            request.adminNotes,
-            status === "rejected" ? "Demande refusée." : "Demande remise en attente.",
-          ),
+          requestedSlots: slots as unknown as Prisma.InputJsonValue,
+          adminNotes: appendTrace(request.adminNotes, `${STATUS_EVENTS[status]} ${describeDates(request, slots)}`),
         },
       });
     });

@@ -5,6 +5,7 @@ import {
   RAMADAN_DAYS,
   formatRamadanSlot,
   fromDayKey,
+  parseRamadanSlots,
   slotKey,
   toDayKey,
   type MainSlot,
@@ -13,6 +14,9 @@ import {
 import { UserFacingError } from "@/lib/server/errors";
 
 type Transaction = Prisma.TransactionClient;
+
+/** Hidden from the administration, but the row stays in the database. */
+export const DELETED_STATUS = "deleted";
 
 /** One lock for both calendars: two confirmations can never be decided at the same time. */
 const CALENDAR_LOCK_ID = 20270208;
@@ -24,7 +28,8 @@ async function lockCalendars(tx: Transaction) {
 }
 
 /**
- * Creates the two Ramadan tables when they are missing. Nothing existing is altered.
+ * Creates the two Ramadan tables, and their later columns, when they are missing. Rows
+ * already there are kept: the new columns only receive their default value.
  *
  * Reservations are never deleted: releasing one clears "activeKey", whose unique
  * constraint is what makes a double reservation impossible in the database itself.
@@ -52,6 +57,13 @@ export async function ensureRamadanTables() {
         "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
         "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
       )
+    `;
+    await tx.$executeRaw`
+      ALTER TABLE "ramadan_requests"
+        ADD COLUMN IF NOT EXISTS "totalPrice" DOUBLE PRECISION NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS "advancePayment" DOUBLE PRECISION NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS "remainingAmount" DOUBLE PRECISION NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS "privateNotes" TEXT NOT NULL DEFAULT ''
     `;
     await tx.$executeRaw`
       CREATE UNIQUE INDEX IF NOT EXISTS "ramadan_requests_dossierNum_key"
@@ -97,6 +109,22 @@ export function findActiveReservations(db: Transaction = prisma) {
     where: { activeKey: { not: null } },
     orderBy: [{ day: "asc" }, { id: "asc" }],
   });
+}
+
+/** The dates a request holds or, when it holds none, those it asks for. */
+export async function findRequestSlots(db: Transaction, request: { id: number; requestedSlots: unknown }) {
+  const reserved = parseRamadanSlots(await db.ramadanReservation.findMany({
+    where: { requestId: request.id, activeKey: { not: null } },
+  }));
+  return reserved.length > 0 ? reserved : parseRamadanSlots(request.requestedSlots);
+}
+
+/** Everything the quote and the contract need. Check the access before calling it. */
+export async function findRequestWithSlots(id: number) {
+  await ensureRamadanTables();
+  const request = await prisma.ramadanRequest.findUnique({ where: { id } });
+  if (!request || request.status === DELETED_STATUS) return null;
+  return { ...request, slots: await findRequestSlots(prisma, request) };
 }
 
 /**
@@ -165,7 +193,7 @@ export async function assertRamadanSlotsFree(tx: Transaction, slots: RamadanSlot
 
   if (taken.length > 0) {
     const labels = [...new Set(taken.map((item) => formatRamadanSlot(item as RamadanSlot)))];
-    throw new UserFacingError(`Déjà réservé : ${labels.join(", ")}. Retirez ces créneaux avant de valider.`);
+    throw new UserFacingError(`Déjà réservé : ${labels.join(", ")}. Retirez ces créneaux avant de valider. / فترات محجوزة، يرجى إلغاء اختيارها قبل التأكيد.`);
   }
 }
 

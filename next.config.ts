@@ -24,7 +24,8 @@ const contentSecurityPolicy = [
 const nextConfig: NextConfig = {
   deploymentId: process.env.NEXT_DEPLOYMENT_ID || vercelDeploymentId,
   outputFileTracingIncludes: {
-    "/api/admin/bookings/*/contrat": ["./public/fonts/*.ttf", "./public/contract/frame.png"],
+    "/api/admin/*/*/contrat": ["./public/fonts/*.ttf", "./public/contract/frame.png"],
+    "/api/admin/*/*/devis": ["./public/fonts/*.ttf", "./public/logo_complet.png"],
   },
   images: {
     // 85 is used by the large home page photo.

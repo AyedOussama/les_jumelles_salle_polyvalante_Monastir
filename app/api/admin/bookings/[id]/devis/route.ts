@@ -1,11 +1,9 @@
-import { readFile } from "fs/promises";
-import path from "path";
 import { createElement } from "react";
-import { renderToBuffer } from "@react-pdf/renderer";
 import { checkAdminSession } from "@/app/actions/auth";
 import { getSettingsAction } from "@/app/actions/settings";
 import { InvoicePDF } from "@/components/booking/InvoicePDF";
 import { prisma } from "@/lib/prisma";
+import { parseRouteId, pdfResponse, readLogoDataUri, sanitizeFileName } from "@/lib/server/pdf";
 import type { BookingExtras } from "@/app/actions/booking";
 
 export const runtime = "nodejs";
@@ -63,26 +61,6 @@ function buildBookingExtras(booking: {
   });
 }
 
-function sanitizeFileName(value: string) {
-  return value
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-zA-Z0-9._-]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 80) || "client";
-}
-
-async function getLogoDataUri(request: Request) {
-  try {
-    const logoPath = path.join(process.cwd(), "public", "logo_complet.png");
-    const logo = await readFile(logoPath);
-    return `data:image/png;base64,${logo.toString("base64")}`;
-  } catch (error) {
-    console.error("[Invoice logo read error]:", error);
-    return new URL("/logo_complet.png", request.url).toString();
-  }
-}
-
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
     const isAdmin = await checkAdminSession();
@@ -90,10 +68,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       return Response.json({ error: "Session administrateur expirée." }, { status: 401 });
     }
 
-    const { id } = await params;
-    const bookingId = Number(id);
-
-    if (!Number.isInteger(bookingId) || bookingId <= 0) {
+    const bookingId = parseRouteId((await params).id);
+    if (!bookingId) {
       return Response.json({ error: "Réservation invalide." }, { status: 400 });
     }
 
@@ -106,7 +82,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     }
 
     const settings = await getSettingsAction();
-    const logoSrc = await getLogoDataUri(request);
+    const logoSrc = await readLogoDataUri(request);
     const pdfDocument = createElement(InvoicePDF, {
       booking: {
         dossierNum: booking.dossierNum,
@@ -125,19 +101,9 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       },
       settings,
       logoSrc,
-    }) as unknown as Parameters<typeof renderToBuffer>[0];
-    const pdfBuffer = await renderToBuffer(pdfDocument);
-    const pdfBytes = new Uint8Array(pdfBuffer.length);
-    pdfBytes.set(pdfBuffer);
-    const filename = `Devis_${booking.dossierNum}_${sanitizeFileName(booking.name)}.pdf`;
-
-    return new Response(pdfBytes, {
-      headers: {
-        "Content-Type": "application/pdf",
-        "Content-Disposition": `attachment; filename="${filename}"`,
-        "Cache-Control": "private, no-store",
-      },
     });
+
+    return await pdfResponse(pdfDocument, `Devis_${booking.dossierNum}_${sanitizeFileName(booking.name)}.pdf`, "attachment");
   } catch (error) {
     console.error("[Invoice PDF route error]:", error);
     return Response.json({ error: "Impossible de générer le devis PDF." }, { status: 500 });

@@ -1,5 +1,4 @@
-import path from "node:path";
-import { Document, Font, Image, Page, Path, StyleSheet, Svg, Text, View } from "@react-pdf/renderer";
+import { Document, Image, Page, Path, StyleSheet, Svg, Text, View } from "@react-pdf/renderer";
 import { CONTRACT_ICON_PATHS } from "@/lib/contract-icons";
 import {
   formatContractDate,
@@ -7,19 +6,12 @@ import {
   type ContractData,
   type ContractSection,
 } from "@/lib/contracts";
-
-Font.register({
-  family: "ContractArabic",
-  fonts: [
-    { src: path.join(process.cwd(), "public/fonts/Tajawal-Regular.ttf"), fontWeight: 400 },
-    { src: path.join(process.cwd(), "public/fonts/Tajawal-Bold.ttf"), fontWeight: 700 },
-  ],
-});
+import { ARABIC_PDF_FONT } from "./pdfFonts";
 
 const NAVY = "#10344d";
 const GOLD = "#bc9946";
 const styles = StyleSheet.create({
-  page: { minHeight: 841.89, fontFamily: "ContractArabic", fontSize: 9, color: NAVY, backgroundColor: "#faf6e8" },
+  page: { minHeight: 841.89, fontFamily: ARABIC_PDF_FONT, fontSize: 9, color: NAVY, backgroundColor: "#faf6e8" },
   artwork: { position: "absolute", top: 0, left: 0, width: 595.28, height: 841.89 },
   title: {
     position: "absolute", top: 133, left: 130, right: 130, height: 65,
@@ -81,10 +73,25 @@ function Party({ title, name, cin, address, phone }: { title: string; name: stri
   );
 }
 
-function Section({ section }: { section: ContractSection }) {
+/** The rental dates (clause 2) fit above the signatures up to 5 printed lines of about 60 characters. */
+const hasManyDates = (section: ContractSection) =>
+  section.number === 2 && section.lines.reduce((count, { text }) => count + Math.ceil(text.length / 60), 0) > 5;
+
+/** One of the two columns. Many scattered dates are printed smaller, and the clauses closer. */
+function SectionColumn({ sections }: { sections: ContractSection[] }) {
+  const tight = sections.some(hasManyDates);
   return (
-    <View style={styles.section} wrap={false}>
-      <View style={styles.sectionHeading}>
+    <View style={styles.column}>
+      {sections.map((section) => <Section key={section.number} section={section} tight={tight} />)}
+    </View>
+  );
+}
+
+function Section({ section, tight }: { section: ContractSection; tight: boolean }) {
+  const lineStyle = hasManyDates(section) ? [styles.sectionLine, { fontSize: 7.2, lineHeight: 1.12 }] : [styles.sectionLine];
+  return (
+    <View style={tight ? { marginBottom: 3 } : styles.section} wrap={false}>
+      <View style={tight ? [styles.sectionHeading, { marginBottom: 3 }] : styles.sectionHeading}>
         <Text style={styles.sectionTitle}>{section.title}</Text>
         <Text style={styles.sectionNumber}>{section.number}</Text>
         <View style={styles.iconCircle}>
@@ -94,7 +101,7 @@ function Section({ section }: { section: ContractSection }) {
         </View>
       </View>
       {section.lines.map((line, index) => (
-        <Text key={index} style={line.bold ? [styles.sectionLine, styles.bold] : styles.sectionLine}>
+        <Text key={index} style={line.bold ? [...lineStyle, styles.bold] : lineStyle}>
           {`${line.bullet ? "• " : ""}${line.text}`}
         </Text>
       ))}
@@ -123,8 +130,8 @@ export function ContractPDF({ data, dossierNum, artworkSrc }: { data: ContractDa
         <Text style={styles.agreement}>وبعد أن تم الاتفاق بين الطرفين على ما يلي:</Text>
         <View style={styles.columnRule} />
         <View style={styles.columns}>
-          <View style={styles.column}>{sections.slice(0, 5).map((section) => <Section key={section.number} section={section} />)}</View>
-          <View style={styles.column}>{sections.slice(5).map((section) => <Section key={section.number} section={section} />)}</View>
+          <SectionColumn sections={sections.slice(0, 5)} />
+          <SectionColumn sections={sections.slice(5)} />
         </View>
         <Text style={styles.copies}>حرر هذا العقد في نسختين أصليتين، لكل طرف نسخة.</Text>
         <View style={styles.signatures}>

@@ -51,7 +51,7 @@ model AppSetting {
 model RamadanRequest {
   id               Int      @id @default(autoincrement())
   dossierNum       String   @unique
-  status           String   @default("pending") // "pending" | "accepted" | "rejected"
+  status           String   @default("pending") // "pending" | "confirmed" | "accepted" | "rejected"
   person           String
   organization     String
   organizationType String
@@ -63,7 +63,14 @@ model RamadanRequest {
   audience         Int?
   technicalNeeds   String   @default("")
   requestedSlots   Json     // [{ day: "2027-02-10", period: "soiree" }]
-  adminNotes       String   @default("")
+  adminNotes       String   @default("") // Automatic history of the request
+
+  // Filled in by the manager
+  totalPrice       Float    @default(0)
+  advancePayment   Float    @default(0)
+  remainingAmount  Float    @default(0)
+  privateNotes     String   @default("")
+
   createdAt        DateTime @default(now())
   updatedAt        DateTime @default(now()) @updatedAt
 

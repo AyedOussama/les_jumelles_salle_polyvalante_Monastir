@@ -35,6 +35,7 @@ export function useRamadanAdmin(enabled: boolean): RamadanAdminState {
       if (result.success) {
         setData(result.data);
         setSessionExpired(false);
+        setLoadError("");
         return "";
       }
       setSessionExpired(result.sessionExpired);
@@ -62,6 +63,8 @@ export function useRamadanAdmin(enabled: boolean): RamadanAdminState {
     changeCount.current += 1;
     setBusy(true);
     const error = await execute(action);
+    // Often refused because someone else changed the request: show its current state.
+    if (error) await execute(getRamadanAdminDataAction);
     changeCount.current += 1;
     setBusy(false);
     return error;

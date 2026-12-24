@@ -15,11 +15,13 @@ import { DashboardReservations } from "@/components/admin/DashboardReservations"
 import type { GroupedPendingBookings, ReservationsTab } from "@/components/admin/DashboardReservations";
 import { EditBookingModal } from "@/components/admin/EditBookingModal";
 import { ContractModal } from "@/components/admin/ContractModal";
+import { bookingContractSource } from "@/components/admin/contractSources";
 import { SettingsPanel } from "@/components/admin/SettingsPanel";
 import { RamadanAdminPanel } from "@/components/ramadan/RamadanAdminPanel";
 import { useRamadanAdmin } from "@/components/ramadan/useRamadanAdmin";
 import ramadanStyles from "@/components/ramadan/ramadan.module.css";
 import { getExtraDisplayLabel } from "@/lib/bookingOptions";
+import { downloadPdf } from "@/lib/downloadPdf";
 
 export function AdminDashboardClient() {
   const { bookings, availability, rejectBooking, cancelBooking, deleteBooking, updateBooking, loadAdminBookings, refreshAvailability } = useBookings();
@@ -103,31 +105,7 @@ export function AdminDashboardClient() {
   const downloadPdfInvoice = async (booking: Booking) => {
     setGeneratingPdfId(booking.id);
     try {
-      const response = await fetch(`/api/admin/bookings/${booking.id}/devis`, {
-        method: "GET",
-        credentials: "same-origin",
-      });
-
-      if (!response.ok) {
-        let errorMessage = "Une erreur est survenue lors de la génération du PDF.";
-        try {
-          const payload = await response.json() as { error?: string };
-          if (payload.error) errorMessage = payload.error;
-        } catch {
-          // Keep the generic message when the server did not return JSON.
-        }
-        throw new Error(errorMessage);
-      }
-
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `Devis_${booking.dossierNum}_${booking.name.replace(/\s+/g, "_")}.pdf`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+      await downloadPdf(`/api/admin/bookings/${booking.id}/devis`, `Devis_${booking.dossierNum}_${booking.name.replace(/\s+/g, "_")}.pdf`);
     } catch (error) {
       console.error("[PDF generation error]:", error);
       toast.error(error instanceof Error ? error.message : "Une erreur est survenue lors de la génération du PDF.");
@@ -529,8 +507,7 @@ export function AdminDashboardClient() {
       {contractBooking && (
         <ContractModal
           key={contractBooking.id}
-          booking={contractBooking}
-          ownerPhone={settings?.about.phone}
+          source={bookingContractSource(contractBooking, settings?.about.phone)}
           onClose={() => setContractBooking(null)}
         />
       )}

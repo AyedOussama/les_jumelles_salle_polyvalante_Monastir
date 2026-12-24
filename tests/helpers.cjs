@@ -47,11 +47,13 @@ function createDatabase({ bookings = [], settings = null } = {}) {
   if (settings) tables.appSetting.push({ key: "site-settings", value: structuredClone(settings) });
   const defaults = {
     booking: { specialNeeds: "", extrasData: {}, totalPrice: 0, advancePayment: 0, remainingAmount: 0, adminNotes: "" },
-    ramadanRequest: { adminNotes: "" },
+    ramadanRequest: { adminNotes: "", totalPrice: 0, advancePayment: 0, remainingAmount: 0, privateNotes: "" },
     ramadanReservation: { activeKey: null, requestId: null, label: "", releasedAt: null },
     appSetting: {},
   };
   const state = { failReads: false, locks: 0 };
+  let writes = 0;
+  const stamp = () => ({ updatedAt: new Date(Date.UTC(2026, 11, 1, 10) + (writes += 1)) });
 
   const model = (name) => {
     const rows = tables[name];
@@ -63,7 +65,7 @@ function createDatabase({ bookings = [], settings = null } = {}) {
       if (name === "ramadanReservation" && data.activeKey && rows.some((row) => row.activeKey === data.activeKey)) {
         throw new Error("Unique constraint failed on activeKey");
       }
-      const row = { id: rows.length + 1, createdAt: new Date("2026-12-01T10:00:00Z"), ...defaults[name], ...structuredClone(data) };
+      const row = { id: rows.length + 1, createdAt: new Date("2026-12-01T10:00:00Z"), ...stamp(), ...defaults[name], ...structuredClone(data) };
       rows.push(row);
       return structuredClone(row);
     };
@@ -72,12 +74,13 @@ function createDatabase({ bookings = [], settings = null } = {}) {
       : row);
     return {
       findMany: async ({ where } = {}) => structuredClone(find(where)),
+      count: async ({ where } = {}) => find(where).length,
       findFirst: async ({ where, include }) => structuredClone(withRequest(find(where)[0], include)) ?? null,
       findUnique: async ({ where }) => structuredClone(find(where)[0]) ?? null,
       create: async ({ data }) => insert(data),
       createMany: async ({ data }) => ({ count: data.map(insert).length }),
-      update: async ({ where, data }) => structuredClone(Object.assign(find(where)[0], structuredClone(data))),
-      updateMany: async ({ where, data }) => ({ count: find(where).map((row) => Object.assign(row, structuredClone(data))).length }),
+      update: async ({ where, data }) => structuredClone(Object.assign(find(where)[0], stamp(), structuredClone(data))),
+      updateMany: async ({ where, data }) => ({ count: find(where).map((row) => Object.assign(row, stamp(), structuredClone(data))).length }),
       upsert: async ({ where, create, update }) => {
         const [row] = rows.filter((item) => matches(item, where));
         return row ? Object.assign(row, structuredClone(update)) : insert(create);

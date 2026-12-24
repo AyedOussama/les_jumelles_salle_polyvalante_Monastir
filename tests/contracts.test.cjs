@@ -100,6 +100,28 @@ test("all ten clauses and the editable amounts are present", () => {
   assert.ok(sections[6].lines.some(({ text }) => text.includes("00:00")));
 });
 
+const ramadanSlots = (count, periods = ["soiree"]) => Array.from({ length: count }, (_, index) => new Date(Date.UTC(2027, 1, 8 + index)).toISOString().slice(0, 10))
+  .flatMap((day) => periods.map((period) => ({ day, period })));
+
+test("a Ramadan contract lists each date with its period, a main one keeps its start and end", () => {
+  const rental = (data) => contracts.getContractSections(data)[1].lines.map(({ text }) => text).join("\n");
+  assert.match(rental(validData()), /تبدأ فترة الكراء من: 20\/11\/2026\nإلى غاية: 21\/11\/2026/);
+  const text = rental(contracts.withContractSlots(validData(), [
+    { day: "2027-02-12", period: "matin" }, { day: "2027-02-12", period: "soiree" }, { day: "2027-03-01", period: "soiree" },
+  ]));
+  assert.match(text, /صباح: 12\/02/);
+  assert.match(text, /سهرة: 12\/02، 01\/03/);
+  assert.match(text, /2027/);
+  // Periods with the same dates share a line; a long run of days is shortened only when the page needs it.
+  const evenings = ramadanSlots(30);
+  assert.match(rental(contracts.withContractSlots(validData(), ramadanSlots(2, ["matin", "soiree"]))), /صباح، سهرة: 08\/02، 09\/02/);
+  assert.match(rental(contracts.withContractSlots(validData(), evenings)), /08\/02، 09\/02، 10\/02.*09\/03/);
+  assert.match(rental(contracts.withContractSlots(validData(), [...evenings, ...ramadanSlots(3, ["matin"])])), /صباح: 8، 9، 10 فيفري\n.*سهرة: من 8 إلى 28 فيفري ومن 1 إلى 9 مارس/);
+  const everyOtherDay = evenings.filter((_, index) => index % 2 === 0);
+  assert.match(rental(contracts.withContractSlots(validData(), [...evenings, ...everyOtherDay.map(({ day }) => ({ day, period: "matin" }))])), /صباح: 8، 10، 12، .*، 28 فيفري و2، 4، 6، 8 مارس/);
+  assert.equal("slots" in contracts.validateContractData(validData()).data, false);
+});
+
 test("save/reopen/update writes only its namespaced contract and preserves all existing data", async () => {
   const api = server();
   const originalBooking = JSON.stringify(booking);
@@ -187,7 +209,23 @@ test("PDF identity boxes and clauses do not overlap, including maximum-length fi
     totalPrice: 1_000_000, advancePayment: 999_999.999,
     securityDeposit: 1_000_000, overtimeHourlyRate: 1_000_000, cancellationDeduction: 999_999.999,
   };
-  for (const data of [validData(), long]) {
+  const everyPeriod = ["matin", "apres_midi", "fin_apres_midi", "soiree"];
+  /** Each period on its own days: "on" days taken, then "off" days free, shifted from one period to the next. */
+  const scattered = (on, off, days = 30) => everyPeriod.flatMap((period, index) =>
+    ramadanSlots(days, [period]).filter((_, day) => (day + index) % (on + off) < on));
+  for (const data of [
+    validData(), long,
+    contracts.withContractSlots(validData(), ramadanSlots(30)),
+    contracts.withContractSlots(long, ramadanSlots(30, everyPeriod)),
+    // Every period of every day, except one different day for each period.
+    contracts.withContractSlots(long, everyPeriod.flatMap((period, index) => ramadanSlots(30, [period]).filter((_, day) => day !== 5 + index * 5))),
+    contracts.withContractSlots(long, scattered(3, 1)),
+    contracts.withContractSlots(long, scattered(5, 2)),
+    contracts.withContractSlots(long, scattered(5, 1)),
+    contracts.withContractSlots(long, scattered(1, 1)),
+    contracts.withContractSlots(long, scattered(1, 3)),
+    contracts.withContractSlots(long, scattered(1, 2)),
+  ]) {
     assert.equal(contracts.validateContractData(data).valid, true);
     let layout;
     const document = ContractPDF({ data, dossierNum: "JUM-TEST", artworkSrc });

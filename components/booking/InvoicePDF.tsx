@@ -7,7 +7,8 @@ import {
   normalizeOptionLabel,
   splitBookingSpecialNeeds,
 } from '@/lib/bookingOptions';
-
+import { RAMADAN_PERIOD_LABELS, fromDayKey, type RamadanSlot } from '@/lib/ramadan';
+import { ARABIC_PDF_FONT } from './pdfFonts';
 
 const MONTH_NAMES_FR = [
   "Janvier", "Février", "Mars", "Avril", "Mai", "Juin",
@@ -91,6 +92,27 @@ const styles = StyleSheet.create({
     color: '#1A242B',
     textTransform: 'uppercase',
   },
+  seasonRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 5,
+  },
+  seasonLabel: {
+    fontSize: 10,
+    fontFamily: 'Helvetica-Bold',
+    color: '#FFFFFF',
+    backgroundColor: '#9B5A7C',
+    borderRadius: 4,
+    paddingVertical: 3,
+    paddingHorizontal: 7,
+    marginRight: 8,
+  },
+  seasonLabelArabic: {
+    fontSize: 11,
+    fontFamily: ARABIC_PDF_FONT,
+    fontWeight: 700,
+    color: '#9B5A7C',
+  },
   dossierNum: {
     fontSize: 12,
     color: '#C5A880',
@@ -112,6 +134,24 @@ const styles = StyleSheet.create({
   gridCol: {
     width: '50%',
     padding: 4,
+  },
+  gridFullRow: {
+    width: '100%',
+    padding: 4,
+  },
+  datesList: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    marginRight: -8, // Same columns as the cells above, which have their own padding.
+  },
+  dateItem: {
+    width: '50%',
+    color: '#475569',
+    marginBottom: 2,
+  },
+  arabicText: {
+    fontFamily: ARABIC_PDF_FONT,
+    fontStyle: 'normal',
   },
   gridLabel: {
     fontWeight: 'bold',
@@ -271,11 +311,14 @@ const styles = StyleSheet.create({
 
 interface InvoiceBooking {
   dossierNum: string;
-  date: number;
+  /** Day and slot of a main booking. A Ramadan request has "ramadanSlots" instead. */
+  date?: number;
   month?: number;
   year?: number;
-  slot: "matinee" | "soiree";
+  slot?: "matinee" | "soiree";
+  ramadanSlots?: RamadanSlot[];
   name: string;
+  organization?: string;
   phone: string;
   eventType: string;
   specialNeeds?: string;
@@ -291,10 +334,47 @@ interface InvoicePDFProps {
   logoSrc?: string;
 }
 
+type TextStyle = (typeof styles)["gridValue" | "notesText"];
+
+/** A text typed by a client: it may be written in Arabic. */
+function ClientText({ style, children }: { style: TextStyle; children: string }) {
+  const isArabic = /[\u0600-\u06ff\u0750-\u077f\ufb50-\ufdff\ufe70-\ufeff]/.test(children);
+  return <Text style={isArabic ? [style, styles.arabicText] : style}>{children}</Text>;
+}
+
+/** One line per day: "12 Février 2027 : Matin, Soirée". */
+function describeRamadanDates(slots: RamadanSlot[]) {
+  const periodsByDay = new Map<string, string[]>();
+  slots.forEach(({ day, period }) => {
+    periodsByDay.set(day, [...(periodsByDay.get(day) ?? []), RAMADAN_PERIOD_LABELS[period].fr]);
+  });
+  return [...periodsByDay].map(([day, periods]) => {
+    const { date, month, year } = fromDayKey(day);
+    return `${date} ${MONTH_NAMES_FR[month]} ${year} : ${periods.join(", ")}`;
+  });
+}
+
 export function InvoicePDF({ booking, settings, logoSrc }: InvoicePDFProps) {
   const logoUrl = logoSrc || (typeof window !== 'undefined' ? `${window.location.origin}/logo_complet.png` : '/logo_complet.png');
   const bookingMonth = booking.month !== undefined ? MONTH_NAMES_FR[booking.month] : "Mai";
   const bookingYear = booking.year !== undefined ? booking.year : 2026;
+  const ramadanDates = booking.ramadanSlots ? describeRamadanDates(booking.ramadanSlots) : null;
+  const details: [string, string][] = ramadanDates
+    ? [
+      ["Client :", booking.name],
+      ["Organisme :", booking.organization || ""],
+      ["Téléphone :", booking.phone],
+      ["Type d'événement :", booking.eventType],
+      ["Date de devis :", new Date().toLocaleDateString('fr-FR')],
+    ]
+    : [
+      ["Client :", booking.name],
+      ["Date de l'événement :", `${booking.date} ${bookingMonth} ${bookingYear}`],
+      ["Téléphone :", booking.phone],
+      ["Créneau horaire :", booking.slot === "matinee" ? "Matinée (10h-16h)" : "Soirée (20h-00h)"],
+      ["Type de cérémonie :", booking.eventType],
+      ["Date de devis :", new Date().toLocaleDateString('fr-FR')],
+    ];
   const { clientNotes, optionLabels } = splitBookingSpecialNeeds(booking.specialNeeds);
 
   const defaultExtrasNames: Record<string, string> = {
@@ -343,6 +423,12 @@ export function InvoicePDF({ booking, settings, logoSrc }: InvoicePDFProps) {
         <View style={styles.dossierInfoRow}>
           <View>
             <Text style={styles.dossierTitle}>DEVIS & CONTRAT DE RÉSERVATION</Text>
+            {ramadanDates && (
+              <View style={styles.seasonRow}>
+                <Text style={styles.seasonLabel}>Spécial Ramadan 2027</Text>
+                <Text style={styles.seasonLabelArabic}>خاص بشهر رمضان 2027</Text>
+              </View>
+            )}
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
             <Text style={styles.metaText}>Dossier N° : </Text>
@@ -352,53 +438,45 @@ export function InvoicePDF({ booking, settings, logoSrc }: InvoicePDFProps) {
 
         {/* Info grid */}
         <View style={styles.grid}>
-          <View style={styles.gridCol}>
-            <Text style={styles.gridLabel}>Client :</Text>
-            <Text style={styles.gridValue}>{booking.name}</Text>
-          </View>
-          <View style={styles.gridCol}>
-            <Text style={styles.gridLabel}>Date de l&apos;événement :</Text>
-            <Text style={styles.gridValue}>{booking.date} {bookingMonth} {bookingYear}</Text>
-          </View>
-          <View style={styles.gridCol}>
-            <Text style={styles.gridLabel}>Téléphone :</Text>
-            <Text style={styles.gridValue}>{booking.phone}</Text>
-          </View>
-          <View style={styles.gridCol}>
-            <Text style={styles.gridLabel}>Créneau horaire :</Text>
-            <Text style={styles.gridValue}>
-              {booking.slot === "matinee" ? "Matinée (10h-16h)" : "Soirée (20h-00h)"}
-            </Text>
-          </View>
-          <View style={styles.gridCol}>
-            <Text style={styles.gridLabel}>Type de cérémonie :</Text>
-            <Text style={styles.gridValue}>{booking.eventType}</Text>
-          </View>
-          <View style={styles.gridCol}>
-            <Text style={styles.gridLabel}>Date de devis :</Text>
-            <Text style={styles.gridValue}>{new Date().toLocaleDateString('fr-FR')}</Text>
-          </View>
-        </View>
-
-        {/* Extras Table */}
-        <Text style={styles.sectionTitle}>Options & Prestations incluses</Text>
-        <View style={styles.table}>
-          <View style={styles.tableRowHeader}>
-            <Text style={styles.tableColHeaderLabel}>Option Prestation</Text>
-            <Text style={styles.tableColHeaderValue}>Sélection</Text>
-          </View>
-          {extrasList.map((extra, idx) => (
-            <View key={idx} style={styles.tableRow}>
-              <Text style={styles.tableColLabel}>{extra.label}</Text>
-              <Text style={styles.tableColValue}>{extra.selected ? "Oui" : "Non"}</Text>
+          {details.map(([label, value]) => (
+            <View key={label} style={styles.gridCol}>
+              <Text style={styles.gridLabel}>{label}</Text>
+              <ClientText style={styles.gridValue}>{value}</ClientText>
             </View>
           ))}
+          {ramadanDates && (
+            <View style={styles.gridFullRow}>
+              <Text style={styles.gridLabel}>Dates et périodes :</Text>
+              <View style={styles.datesList}>
+                {ramadanDates.map((line) => <Text key={line} style={styles.dateItem}>{line}</Text>)}
+              </View>
+            </View>
+          )}
         </View>
+
+        {/* Extras Table: the options of the hall do not concern Ramadan */}
+        {!ramadanDates && (
+          <>
+            <Text style={styles.sectionTitle}>Options & Prestations incluses</Text>
+            <View style={styles.table}>
+              <View style={styles.tableRowHeader}>
+                <Text style={styles.tableColHeaderLabel}>Option Prestation</Text>
+                <Text style={styles.tableColHeaderValue}>Sélection</Text>
+              </View>
+              {extrasList.map((extra, idx) => (
+                <View key={idx} style={styles.tableRow}>
+                  <Text style={styles.tableColLabel}>{extra.label}</Text>
+                  <Text style={styles.tableColValue}>{extra.selected ? "Oui" : "Non"}</Text>
+                </View>
+              ))}
+            </View>
+          </>
+        )}
 
         {/* Pricing Summary */}
         <View style={styles.financialSummaryBox}>
           <View style={styles.financialRow}>
-            <Text style={{ color: '#64748B' }}>Prix Total Prestations :</Text>
+            <Text style={{ color: '#64748B' }}>{ramadanDates ? "Prix total :" : "Prix Total Prestations :"}</Text>
             <Text style={styles.boldText}>{formatPdfMoney(booking.totalPrice)}</Text>
           </View>
           <View style={styles.financialRow}>
@@ -415,26 +493,27 @@ export function InvoicePDF({ booking, settings, logoSrc }: InvoicePDFProps) {
         {clientNotes ? (
           <View style={styles.notesBox}>
             <Text style={styles.notesTitle}>Demandes & Instructions particulières client :</Text>
-            <Text style={styles.notesText}>{clientNotes}</Text>
+            <ClientText style={styles.notesText}>{clientNotes}</ClientText>
           </View>
         ) : null}
 
-        {/* Terms and conditions */}
-        <Text style={styles.clauseText}>
-          Ce devis prévaut pour la date réservée. La réservation n&apos;est définitive qu&apos;à la signature du contrat officiel et à la réception de l&apos;acompte convenu. En cas d&apos;annulation moins de 30 jours avant, l&apos;acompte ne sera pas remboursé.
-        </Text>
+        {/* Terms and signatures, always on the same page */}
+        <View wrap={false}>
+          <Text style={styles.clauseText}>
+            Ce devis prévaut pour {ramadanDates && ramadanDates.length > 1 ? "les dates réservées" : "la date réservée"}. La réservation n&apos;est définitive qu&apos;à la signature du contrat officiel et à la réception de l&apos;acompte convenu. En cas d&apos;annulation moins de 30 jours avant, l&apos;acompte ne sera pas remboursé.
+          </Text>
 
-        {/* Signature Blocks */}
-        <View style={styles.signatureContainer}>
-          <View style={styles.signatureBlock}>
-            <Text style={styles.signatureTitle}>Signature Client</Text>
-            <Text style={styles.signatureSubtitle}>(précédé de la mention &quot;Lu et approuvé&quot;)</Text>
-            <View style={styles.signatureLine} />
-          </View>
-          <View style={styles.signatureBlock}>
-            <Text style={styles.signatureTitle}>Le Gérant (Cachet & Signature)</Text>
-            <Text style={styles.signatureSubtitle}>Pour la direction &quot;Les Jumelles&quot;</Text>
-            <View style={styles.signatureLine} />
+          <View style={styles.signatureContainer}>
+            <View style={styles.signatureBlock}>
+              <Text style={styles.signatureTitle}>Signature Client</Text>
+              <Text style={styles.signatureSubtitle}>(précédé de la mention &quot;Lu et approuvé&quot;)</Text>
+              <View style={styles.signatureLine} />
+            </View>
+            <View style={styles.signatureBlock}>
+              <Text style={styles.signatureTitle}>Le Gérant (Cachet & Signature)</Text>
+              <Text style={styles.signatureSubtitle}>Pour la direction &quot;Les Jumelles&quot;</Text>
+              <View style={styles.signatureLine} />
+            </View>
           </View>
         </View>
 

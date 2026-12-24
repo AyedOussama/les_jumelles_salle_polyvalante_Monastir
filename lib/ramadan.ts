@@ -69,7 +69,18 @@ export interface RamadanAvailability extends RamadanSlot {
   status: Exclude<RamadanSlotStatus, "available">;
 }
 
-export type RamadanRequestStatus = "pending" | "accepted" | "rejected";
+export type RamadanRequestStatus = "pending" | "confirmed" | "accepted" | "rejected";
+
+/**
+ * Requests still waiting for their dates, shown as pending in both calendars. The dates are
+ * taken only once the request is accepted.
+ */
+export const RAMADAN_WAITING_STATUSES: RamadanRequestStatus[] = ["pending", "confirmed"];
+
+/** Confirmed once the advance is paid, then accepted. */
+export function isRamadanAdvancePaid(status: string) {
+  return status === "confirmed" || status === "accepted";
+}
 
 export interface RamadanRequestInput {
   person: string;
@@ -85,13 +96,30 @@ export interface RamadanRequestInput {
   slots: RamadanSlot[];
 }
 
-export interface RamadanRequest extends Omit<RamadanRequestInput, "slots"> {
+/** What the manager fills in to follow a request and to confirm it. */
+export interface RamadanRequestEdit {
+  slots: RamadanSlot[];
+  person: string;
+  organization: string;
+  phone: string;
+  email: string;
+  eventType: string;
+  technicalNeeds: string;
+  totalPrice: number;
+  advancePayment: number;
+  privateNotes: string;
+}
+
+export interface RamadanRequest extends Omit<RamadanRequestInput, "slots">, Omit<RamadanRequestEdit, "slots"> {
   id: number;
   dossierNum: string;
   status: RamadanRequestStatus;
   requestedSlots: RamadanSlot[];
+  remainingAmount: number;
+  /** Automatic history of the request. */
   adminNotes: string;
   createdAt: string;
+  updatedAt: string;
 }
 
 export interface RamadanReservation extends RamadanSlot {
@@ -111,6 +139,7 @@ export interface RamadanAdminData {
   requests: RamadanRequest[];
   reservations: RamadanReservation[];
   mainBookings: MainCalendarOccupation[];
+  ownerPhone: string;
 }
 
 export function slotKey(slot: RamadanSlot) {
@@ -169,12 +198,21 @@ export function formatRamadanSlot(slot: RamadanSlot) {
   return `${formatRamadanDay(slot.day)} · ${RAMADAN_PERIOD_LABELS[slot.period].fr}`;
 }
 
+export function compareRamadanSlots(a: RamadanSlot, b: RamadanSlot) {
+  if (a.day !== b.day) return a.day < b.day ? -1 : 1;
+  return RAMADAN_PERIODS.indexOf(a.period) - RAMADAN_PERIODS.indexOf(b.period);
+}
+
 export function sortRamadanSlots<T extends RamadanSlot>(slots: T[]): T[] {
-  return [...slots].sort((a, b) =>
-    a.day === b.day
-      ? RAMADAN_PERIODS.indexOf(a.period) - RAMADAN_PERIODS.indexOf(b.period)
-      : a.day < b.day ? -1 : 1,
-  );
+  return [...slots].sort(compareRamadanSlots);
+}
+
+/** Requests waiting for at least one of these periods, in their order of arrival. */
+export function getRamadanQueue(requests: RamadanRequest[], slots: RamadanSlot[]) {
+  const wanted = new Set(slots.map(slotKey));
+  return requests
+    .filter((request) => RAMADAN_WAITING_STATUSES.includes(request.status) && request.requestedSlots.some((slot) => wanted.has(slotKey(slot))))
+    .sort((a, b) => a.id - b.id);
 }
 
 /** Keeps only real, distinct Ramadan slots. Used on every list coming from a browser or from JSON. */
@@ -191,12 +229,93 @@ export function parseRamadanSlots(value: unknown): RamadanSlot[] {
   return sortRamadanSlots([...slots.values()]);
 }
 
-export function validateRamadanRequest(input: unknown):
-  | { valid: true; data: RamadanRequestInput }
-  | { valid: false; error: string } {
+/** The lists above are bilingual, "français / عربي": the quote is in French, the contract in Arabic. */
+export function getFrenchLabel(label: string) {
+  return label.split(" / ")[0];
+}
+
+export function getArabicLabel(label: string) {
+  return label.split(" / ")[1] ?? label;
+}
+
+export function getRamadanRemainingAmount({ totalPrice, advancePayment }: Pick<RamadanRequestEdit, "totalPrice" | "advancePayment">) {
+  return Math.round(Math.max(0, totalPrice - advancePayment) * 1000) / 1000;
+}
+
+export function formatRamadanMoney(amount: number) {
+  const value = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 3 }).format(amount);
+  return `${value.replace(/[\u202f\u00a0]/g, " ")} TND`;
+}
+
+function readSource(input: unknown) {
   const source = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
   const text = (key: string, maxLength: number) =>
     typeof source[key] === "string" ? (source[key] as string).trim().slice(0, maxLength) : "";
+  return { source, text };
+}
+
+/** Contact details, checked the same way in the public form and in the manager's sheet. */
+function getContactError({ person, organization, phone, email, eventType }: Pick<
+  RamadanRequestEdit, "person" | "organization" | "phone" | "email" | "eventType"
+>) {
+  const digits = phone.replace(/\D/g, "");
+  if (!person || !organization) return "Le nom et l'organisme sont obligatoires. / الاسم واسم الهيكل إجباريان.";
+  if (!/^[+\d\s()./-]{6,32}$/.test(phone) || digits.length < 8 || digits.length > 15) {
+    return "Numéro de téléphone invalide. / رقم الهاتف غير صحيح.";
+  }
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return "Adresse e-mail invalide. / البريد الإلكتروني غير صحيح.";
+  }
+  if (!(RAMADAN_EVENT_TYPES as readonly string[]).includes(eventType)) {
+    return "Choisissez un type d'événement. / اختاروا نوع العرض.";
+  }
+  return "";
+}
+
+/** Rules of the manager's sheet, applied by the screen and again by the server. */
+export function validateRamadanEdit(input: unknown, confirming: boolean):
+  | { valid: true; data: RamadanRequestEdit }
+  | { valid: false; error: string } {
+  const { source, text } = readSource(input);
+  const amount = (key: string) => {
+    const value = source[key];
+    return typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(value, 0), 1_000_000) : 0;
+  };
+  const fail = (error: string) => ({ valid: false as const, error });
+
+  const data: RamadanRequestEdit = {
+    slots: parseRamadanSlots(source.slots),
+    person: text("person", 100),
+    organization: text("organization", 120),
+    phone: text("phone", 24),
+    email: text("email", 160),
+    eventType: text("eventType", 80),
+    technicalNeeds: text("technicalNeeds", 1000),
+    totalPrice: amount("totalPrice"),
+    advancePayment: amount("advancePayment"),
+    privateNotes: text("privateNotes", 5000),
+  };
+
+  if (data.slots.length === 0) return fail("Choisissez au moins un créneau. / اختاروا فترة واحدة على الأقل.");
+  const contactError = getContactError(data);
+  if (contactError) return fail(contactError);
+  if (confirming && data.advancePayment <= 0) {
+    return fail("Le montant d'avance est obligatoire avant de confirmer la réservation. / العربون إجباري قبل تأكيد الحجز.");
+  }
+  if (confirming && data.totalPrice <= 0) {
+    return fail("Indiquez le prix total convenu avant de confirmer la réservation. / أدخلوا المبلغ الإجمالي قبل تأكيد الحجز.");
+  }
+  if (data.advancePayment > data.totalPrice) {
+    return fail("L'avance ne peut pas dépasser le prix total. / لا يمكن أن يتجاوز العربون المبلغ الإجمالي.");
+  }
+
+  return { valid: true, data };
+}
+
+export function validateRamadanRequest(input: unknown):
+  | { valid: true; data: RamadanRequestInput }
+  | { valid: false; error: string } {
+  const { source, text } = readSource(input);
   const fail = (error: string) => ({ valid: false as const, error });
 
   const data: RamadanRequestInput = {
@@ -213,21 +332,10 @@ export function validateRamadanRequest(input: unknown):
     slots: parseRamadanSlots(source.slots),
   };
 
-  if (!data.person || !data.organization) {
-    return fail("Le nom et l'organisme sont obligatoires. / الاسم واسم الهيكل إجباريان.");
-  }
+  const contactError = getContactError(data);
+  if (contactError) return fail(contactError);
   if (!(RAMADAN_ORGANIZATION_TYPES as readonly string[]).includes(data.organizationType)) {
     return fail("Choisissez un type d'organisme. / اختاروا نوع الهيكل.");
-  }
-  const digits = data.phone.replace(/\D/g, "");
-  if (!/^[+\d\s()./-]{6,32}$/.test(data.phone) || digits.length < 8 || digits.length > 15) {
-    return fail("Numéro de téléphone invalide. / رقم الهاتف غير صحيح.");
-  }
-  if (data.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email)) {
-    return fail("Adresse e-mail invalide. / البريد الإلكتروني غير صحيح.");
-  }
-  if (!(RAMADAN_EVENT_TYPES as readonly string[]).includes(data.eventType)) {
-    return fail("Choisissez un type d'événement. / اختاروا نوع العرض.");
   }
   if (source.audience !== null && source.audience !== undefined) {
     const audience = Number(source.audience);

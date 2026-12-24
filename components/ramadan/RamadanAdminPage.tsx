@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
-import { loginRamadanAdminAction, logoutRamadanAdminAction } from "@/app/actions/ramadan";
+import { getRamadanAdminDataAction, loginRamadanAdminAction, logoutRamadanAdminAction } from "@/app/actions/ramadan";
 import { RamadanAdminPanel } from "./RamadanAdminPanel";
 import { useRamadanAdmin } from "./useRamadanAdmin";
 import styles from "./ramadan.module.css";
@@ -15,7 +15,8 @@ export function RamadanAdminPage({ initiallyConnected }: { initiallyConnected: b
   return (
     <>
       {admin.sessionExpired && (
-        <LoginPanel expired onConnected={() => window.location.reload()} />
+        // Without reloading the page: a sheet being filled in stays open.
+        <LoginPanel expired onConnected={() => void admin.run(getRamadanAdminDataAction)} />
       )}
       <RamadanAdminPanel
         admin={admin}
@@ -68,7 +69,7 @@ function LoginPanel({ onConnected, expired = false }: { onConnected: () => void;
         {expired ? "Votre session a expiré. Reconnectez-vous pour continuer." : "Espace réservé à l'équipe Les Jumelles."}
       </p>
       <label className={styles.label} htmlFor="ramadan-username">Nom d&apos;utilisateur / اسم المستخدم</label>
-      <input id="ramadan-username" name="username" autoComplete="username" autoCapitalize="none" required />
+      <input id="ramadan-username" name="username" autoComplete="username" autoCapitalize="none" autoFocus={expired} required />
       <label className={styles.label} htmlFor="ramadan-password">Mot de passe / كلمة السر</label>
       <input id="ramadan-password" name="password" type="password" autoComplete="current-password" placeholder="Mot de passe" required />
       <button className={styles.primary} type="submit" disabled={loading}>

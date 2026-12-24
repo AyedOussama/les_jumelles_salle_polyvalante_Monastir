@@ -2,32 +2,34 @@
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AlertCircle, CheckCircle2, Download, Eye, FilePenLine, Loader2, Printer, Save, ShieldCheck, X } from "lucide-react";
-import { getBookingContractAction, saveBookingContractAction } from "@/app/actions/contract";
-import type { Booking } from "@/lib/context/BookingContext";
 import { useToast } from "@/lib/context/ToastContext";
 import {
   CONTRACT_PAYMENT_METHODS,
   CONTRACT_TEXT_LIMITS,
   contractRemainingAmount,
-  createContractDraft,
   formatContractMoney,
+  getContractSections,
   normalizeContractDigits,
   validateContractData,
+  withContractSlots,
   type ContractData,
   type ContractErrors,
 } from "@/lib/contracts";
 import { ContractPreview } from "./ContractPreview";
+import type { ContractSource } from "./contractSources";
 
 type Operation = "save" | "download" | "print";
-type TextField = Exclude<keyof ContractData, "totalPrice" | "advancePayment" | "securityDeposit" | "overtimeHourlyRate" | "cancellationDeduction">;
+type TextField = Exclude<keyof ContractData, "totalPrice" | "advancePayment" | "securityDeposit" | "overtimeHourlyRate" | "cancellationDeduction" | "slots">;
 type AmountField = "totalPrice" | "advancePayment" | "securityDeposit" | "overtimeHourlyRate" | "cancellationDeduction";
 
-export function ContractModal({ booking, ownerPhone, onClose }: { booking: Booking; ownerPhone?: string; onClose: () => void }) {
+export function ContractModal({ source: openedSource, onClose }: { source: ContractSource; onClose: () => void }) {
   const toast = useToast();
+  // Kept as it was when the window opened: a refresh of the list must not reload the form.
+  const [source] = useState(openedSource);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const [initialDraft] = useState(() => createContractDraft(booking, ownerPhone));
-  const [data, setData] = useState<ContractData>(initialDraft);
-  const [savedSignature, setSavedSignature] = useState(() => JSON.stringify(initialDraft));
+  const [data, setData] = useState<ContractData>(source.draft);
+  const [savedSignature, setSavedSignature] = useState(() => JSON.stringify(source.draft));
+  const [datesChanged, setDatesChanged] = useState(false);
   const [savedAt, setSavedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -39,11 +41,11 @@ export function ContractModal({ booking, ownerPhone, onClose }: { booking: Booki
   const [showDiscard, setShowDiscard] = useState(false);
   const busy = operation !== null;
   const dirty = JSON.stringify(data) !== savedSignature;
-  const idPrefix = `contract-${booking.id}`;
+  const idPrefix = `contract-${source.id}`;
 
   useEffect(() => {
     let ignore = false;
-    getBookingContractAction(booking.id).then((result) => {
+    source.load().then((result) => {
       if (ignore) return;
       if (!result.success) {
         setLoadError(result.error);
@@ -51,9 +53,11 @@ export function ContractModal({ booking, ownerPhone, onClose }: { booking: Booki
         return;
       }
       const { contract } = result;
-      const draft = contract?.data || initialDraft;
-      setData(draft);
-      setSavedSignature(JSON.stringify(draft));
+      const saved = contract?.data || source.draft;
+      const current = source.slots ? withContractSlots(saved, source.slots) : saved;
+      setData(current);
+      setSavedSignature(JSON.stringify(saved));
+      setDatesChanged(JSON.stringify(current) !== JSON.stringify(saved));
       setSavedAt(contract?.savedAt || null);
       setLoading(false);
     }).catch(() => {
@@ -62,7 +66,7 @@ export function ContractModal({ booking, ownerPhone, onClose }: { booking: Booki
       setLoading(false);
     });
     return () => { ignore = true; };
-  }, [booking.id, loadAttempt, initialDraft]);
+  }, [source, loadAttempt]);
 
   useEffect(() => {
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -141,7 +145,7 @@ export function ContractModal({ booking, ownerPhone, onClose }: { booking: Booki
     setOperation(mode);
     setErrorMessage("");
     try {
-      const result = await saveBookingContractAction(booking.id, validation.data);
+      const result = await source.save(validation.data);
       if (!result.success) {
         setErrors(result.errors);
         setActiveTab("edit");
@@ -150,11 +154,12 @@ export function ContractModal({ booking, ownerPhone, onClose }: { booking: Booki
       setData(result.contract.data);
       setSavedSignature(JSON.stringify(result.contract.data));
       setSavedAt(result.contract.savedAt);
+      setDatesChanged(false);
       if (mode === "save") {
         toast.success("Contrat enregistré. La réservation et le devis n'ont pas été modifiés.");
         return;
       }
-      const response = await fetch(`/api/admin/bookings/${booking.id}/contrat`, {
+      const response = await fetch(source.pdfUrl, {
         credentials: "same-origin", cache: "no-store",
       });
       if (!response.ok) {
@@ -170,7 +175,7 @@ export function ContractModal({ booking, ownerPhone, onClose }: { booking: Booki
       } else {
         const link = document.createElement("a");
         link.href = url;
-        link.download = `Contrat_${booking.dossierNum.replace(/[^a-zA-Z0-9_-]/g, "_")}.pdf`;
+        link.download = `Contrat_${source.dossierNum.replace(/[^a-zA-Z0-9_-]/g, "_")}.pdf`;
         document.body.appendChild(link);
         link.click();
         link.remove();
@@ -222,7 +227,7 @@ export function ContractModal({ booking, ownerPhone, onClose }: { booking: Booki
       <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={`${idPrefix}-title`} tabIndex={-1} className="relative flex max-h-[95dvh] w-full max-w-6xl flex-col overflow-hidden rounded-3xl border border-[#C5A880]/30 bg-white shadow-2xl outline-none">
         <header className="flex items-start justify-between gap-3 border-b border-slate-100 bg-slate-50/70 px-5 py-4 sm:px-7">
           <div>
-            <span className="text-[10px] font-bold uppercase tracking-widest text-[#a38556]">Dossier {booking.dossierNum} · Document indépendant du devis</span>
+            <span className="text-[10px] font-bold uppercase tracking-widest text-[#a38556]">Dossier {source.dossierNum} · Document indépendant du devis</span>
             <h2 id={`${idPrefix}-title`} className="mt-1 flex items-center gap-2 text-xl font-bold text-slate-900"><FilePenLine size={22} className="text-[#a38556]" />Contrat de location</h2>
             <p className="mt-1 text-sm text-slate-500" lang="ar" dir="rtl">عقد كراء واستغلال فضاء Les Jumelles</p>
           </div>
@@ -249,6 +254,7 @@ export function ContractModal({ booking, ownerPhone, onClose }: { booking: Booki
             </div>
           ) : <>
             {errorMessage && <p role="alert" className="mb-5 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm font-semibold text-rose-700"><AlertCircle size={18} className="shrink-0" /><span dir="auto">{errorMessage}</span></p>}
+            {datesChanged && <p role="status" className="mb-5 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm font-semibold text-amber-800"><AlertCircle size={18} className="shrink-0" />Les dates de la réservation ont changé depuis le dernier contrat. Vérifiez, puis enregistrez pour le mettre à jour.</p>}
             <div role="tabpanel" id={`${idPrefix}-panel-edit`} aria-labelledby={`${idPrefix}-tab-edit`} hidden={activeTab !== "edit"}>
               <p className="mb-5 flex items-start gap-2 rounded-xl border border-sky-100 bg-sky-50 p-4 text-xs leading-relaxed text-sky-900"><ShieldCheck size={18} className="shrink-0" />Les informations connues sont préremplies et restent modifiables pour ce contrat uniquement. Aucun changement de réservation, de devis ou de données existantes.</p>
               <form id={`${idPrefix}-form`} noValidate onSubmit={(event) => { event.preventDefault(); void handleSave("save"); }} lang="ar" dir="rtl" style={{ fontFamily: '"Contract Tajawal", Arial, sans-serif' }}>
@@ -265,7 +271,11 @@ export function ContractModal({ booking, ownerPhone, onClose }: { booking: Booki
                   </div>
                   <FormSection title="موضوع العقد ومدة الكراء">
                     {field("contractDate", "تاريخ إبرام العقد", "date")}{field("eventType", "الحفل / المناسبة")}
-                    {field("startDate", "بداية فترة الكراء", "date")}{field("endDate", "نهاية فترة الكراء", "date")}
+                    {data.slots ? (
+                      <div className="rounded-xl border border-[#C5A880]/25 bg-[#FAF6F0] px-4 py-3 text-sm font-medium text-slate-700 sm:col-span-2">
+                        {getContractSections(data)[1].lines.map(({ text }) => <p key={text}>{text}</p>)}
+                      </div>
+                    ) : <>{field("startDate", "بداية فترة الكراء", "date")}{field("endDate", "نهاية فترة الكراء", "date")}</>}
                     {field("entryTime", "وقت الدخول إلى القاعة", "time")}{field("exitTime", "وقت الخروج من القاعة", "time")}
                     <p className="text-xs text-slate-500 sm:col-span-2">توقيت الخروج 00:00 يعني منتصف الليل. يمكن أن ينتهي الحفل في اليوم الموالي.</p>
                   </FormSection>
@@ -289,7 +299,7 @@ export function ContractModal({ booking, ownerPhone, onClose }: { booking: Booki
             </div>
             <div role="tabpanel" id={`${idPrefix}-panel-preview`} aria-labelledby={`${idPrefix}-tab-preview`} hidden={activeTab !== "preview"}>
               <p className="mb-4 text-center text-xs text-slate-500">Contrat en arabe · Format A4 · Les deux signatures restent à compléter à la main.</p>
-              {activeTab === "preview" && <div className="mx-auto max-w-[906px]"><ContractPreview data={data} dossierNum={booking.dossierNum} /></div>}
+              {activeTab === "preview" && <div className="mx-auto max-w-[906px]"><ContractPreview data={data} dossierNum={source.dossierNum} /></div>}
             </div>
           </>}
         </div>
